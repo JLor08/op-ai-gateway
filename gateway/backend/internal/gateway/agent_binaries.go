@@ -780,6 +780,12 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // pypi prefill entries fail until it is set.
   "mirror_tool_uv": "",
 
+  // Absolute path of the apt-get binary apt prefill runs; it counts only on
+  // a Debian-family storage server. File or environment only
+  // (OP_AGENT_MIRROR_TOOL_APT_GET), no flag. Empty (the default) means none:
+  // apt prefill entries fail until it is set.
+  "mirror_tool_apt_get": "",
+
   // Run the mirror client: a local forwarder that routes pip and uv to the
   // storage servers' mirror. File or environment only
   // (OP_AGENT_MIRROR_CLIENT), no flag. false (the default) means no

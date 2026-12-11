@@ -13,8 +13,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/transfer"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +37,12 @@ const internalShutdownTimeout = 5 * time.Second
 // resolve against the endpoint URL the resolver asked.
 var forwardHeaders = []string{"Accept", "Range", "If-Range", "If-None-Match", "If-Modified-Since", mirror.HeaderExpectSHA256}
 
+// maxRecords bounds the fetches an internal endpoint records per run.
+const maxRecords = 20000
+
+// maxRecordKeyBytes bounds an X-OP-Mirror-Key taken as a record's key.
+const maxRecordKeyBytes = 1024
+
 // hopHeaders are not relayed from a peer's answer.
 var hopHeaders = map[string]bool{
 	"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,
@@ -54,22 +62,28 @@ type internalRun struct {
 	backoff map[string]time.Time // endpoint → failed-until
 	stopped bool                 // no handler starts once set
 	active  sync.WaitGroup       // running handlers; Add only while !stopped
+	// records are the GETs answered 200, in request order, each (source,
+	// holder, key) once, at most maxRecords; seen indexes them.
+	records []mirror.FetchRecord
+	seen    map[mirror.FetchRecord]bool
 }
 
 // startInternal starts the internal endpoint of a prefill run on an
-// ephemeral loopback port and returns its base URL and the function that
-// closes it (idempotent). A source this server serves is served locally
-// with origin prefill; any other source of the run is proxied to its
-// endpoints with the peer key, failing over as the forwarder does.
-func (s *Service) startInternal(runID string, sources []transfer.MirrorRouteSource) (base string, stop func(), err error) {
+// ephemeral loopback port and returns it (its base URL in base, its record
+// through fetched) and the function that closes it (idempotent). A source
+// this server serves is served locally with origin prefill; any other
+// source of the run is proxied to its endpoints with the peer key, failing
+// over as the forwarder does.
+func (s *Service) startInternal(runID string, sources []transfer.MirrorRouteSource) (run *internalRun, stop func(), err error) {
 	var tok [32]byte
 	if _, err := rand.Read(tok[:]); err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
-	run := &internalRun{
+	run = &internalRun{
 		s: s, runID: runID, token: hex.EncodeToString(tok[:]),
 		sources: map[string]transfer.MirrorRouteSource{},
 		backoff: map[string]time.Time{},
+		seen:    map[mirror.FetchRecord]bool{},
 	}
 	for _, rs := range sources {
 		if _, dup := run.sources[rs.Name]; !dup {
@@ -78,7 +92,7 @@ func (s *Service) startInternal(runID string, sources []transfer.MirrorRouteSour
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	run.base = "http://" + ln.Addr().String() + "/r/" + run.token + "/"
 	srv := &http.Server{
@@ -89,7 +103,7 @@ func (s *Service) startInternal(runID string, sources []transfer.MirrorRouteSour
 	}
 	go func() { _ = srv.Serve(ln) }()
 	stop = sync.OnceFunc(func() { run.stop(srv, ln) })
-	return run.base, stop, nil
+	return run, stop, nil
 }
 
 // stop closes the endpoint and returns once no handler runs, so the
@@ -131,12 +145,7 @@ func (run *internalRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name, tail, _ := strings.Cut(rest, "/")
 	rs, inRun := run.sources[name]
 	if sv := run.s.cfg.Load().sources[name]; inRun && sv != nil {
-		// The client-visible base of the source is this endpoint's, whatever
-		// the caller sent: links in the answer (a tree page's next page)
-		// point back here.
-		r.Header.Set(mirror.HeaderBase, run.base+name+"/")
-		w.Header().Set(mirror.HeaderHolder, "")
-		http.StripPrefix("/r/"+run.token+"/"+name, sv.prefill).ServeHTTP(w, r)
+		run.serveLocal(w, r, name, tail, sv)
 		return
 	}
 	if !inRun {
@@ -151,20 +160,129 @@ func (run *internalRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeCode(w, http.StatusBadGateway, codeUpstreamFailed)
 		return
 	}
-	run.proxy(w, r, listenerPrefix+name+"/"+tail, rs.Endpoints)
+	run.proxy(w, r, name, tail, rs.Endpoints)
 }
 
-// proxy answers r from the first endpoint that answers usefully. It fails
-// over on a connection error, a timeout, a 5xx or a miss offline -- always
-// before any byte reached the client -- and tries endpoints that failed in
-// the last peerBackoff after the others.
-func (run *internalRun) proxy(w http.ResponseWriter, r *http.Request, escapedPath string, endpoints []transfer.MirrorEndpoint) {
+// serveLocal answers r from this server's adapter handler of source name
+// (with origin prefill) and records a GET it answered 200 without aborting
+// the answer.
+func (run *internalRun) serveLocal(w http.ResponseWriter, r *http.Request, name, tail string, sv *served) {
+	// The client-visible base of the source is this endpoint's, whatever
+	// the caller sent: links in the answer (a tree page's next page) point
+	// back here.
+	r.Header.Set(mirror.HeaderBase, run.base+name+"/")
+	w.Header().Set(mirror.HeaderHolder, "")
+	sw := &statusWriter{ResponseWriter: w}
+	// A handler that aborts the answer panics past the record.
+	http.StripPrefix("/r/"+run.token+"/"+name, sv.prefill).ServeHTTP(sw, r)
+	run.record(r, sw.status, name, "", w.Header().Get(mirror.HeaderKey), tail)
+}
+
+// record notes a GET answered 200 from holder: the key the answer named
+// when it is usable, else the decoded path below the source (recordKey).
+func (run *internalRun) record(r *http.Request, status int, source, holder, headerKey, tail string) {
+	if r.Method != http.MethodGet || status != http.StatusOK {
+		return
+	}
+	key := recordKey(headerKey, tail)
+	if key == "" {
+		return
+	}
+	rec := mirror.FetchRecord{Source: source, Holder: holder, Key: key}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.seen[rec] || len(run.records) >= maxRecords {
+		return
+	}
+	run.seen[rec] = true
+	run.records = append(run.records, rec)
+}
+
+// fetched returns a copy of the run's records (the PrefillRunner's
+// fetched function).
+func (run *internalRun) fetched() []mirror.FetchRecord {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return slices.Clone(run.records)
+}
+
+// recordKey is the key of a recorded fetch: headerKey when it is 1..1024
+// bytes of printable ASCII without a ".." segment, else the decoded escaped
+// path tail ("" when it does not decode).
+func recordKey(headerKey, tail string) string {
+	if usableKey(headerKey) {
+		return headerKey
+	}
+	p, err := url.PathUnescape(tail)
+	if err != nil {
+		return ""
+	}
+	return p
+}
+
+func usableKey(k string) bool {
+	if k == "" || len(k) > maxRecordKeyBytes {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		if k[i] < 0x20 || k[i] > 0x7e {
+			return false
+		}
+	}
+	return !slices.Contains(strings.Split(k, "/"), "..")
+}
+
+// statusWriter notes the status of the answer written through it.
+type statusWriter struct {
+	http.ResponseWriter
+	status int // the final status; 0 until written
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 && code >= 200 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// ReadFrom keeps the underlying writer's ReadFrom (sendfile) in use.
+func (w *statusWriter) ReadFrom(src io.Reader) (int64, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return io.Copy(w.ResponseWriter, src)
+}
+
+// Unwrap lets http.ResponseController reach the connection (Flush).
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// peerRequestHeaders are the headers of r passed on to a peer.
+func peerRequestHeaders(r *http.Request) http.Header {
 	h := http.Header{}
 	for _, k := range forwardHeaders {
 		if v := r.Header.Values(k); len(v) > 0 {
 			h[k] = v
 		}
 	}
+	return h
+}
+
+// proxy answers r for source name (tail below it, escaped) from the first
+// endpoint that answers usefully, recording a GET relayed 200 whose body did
+// not break off. It
+// fails over on a connection error, a timeout, a 5xx or a miss offline --
+// always before any byte reached the client -- and tries endpoints that
+// failed in the last peerBackoff after the others.
+func (run *internalRun) proxy(w http.ResponseWriter, r *http.Request, name, tail string, endpoints []transfer.MirrorEndpoint) {
+	escapedPath := listenerPrefix + name + "/" + tail
+	h := peerRequestHeaders(r)
 	peerKey := run.s.cfg.Load().peerKey
 	if peerKey == "" {
 		// No peer key, no peer request: an empty bearer is never sent.
@@ -190,7 +308,9 @@ func (run *internalRun) proxy(w http.ResponseWriter, r *http.Request, escapedPat
 			run.failed(ep)
 			continue
 		}
+		// relay panics on a body that breaks off, past the record.
 		relay(w, resp, ep.ServerID)
+		run.record(r, resp.StatusCode, name, ep.ServerID, resp.Header.Get(mirror.HeaderKey), tail)
 		return
 	}
 	w.Header().Set(mirror.HeaderHolder, "")

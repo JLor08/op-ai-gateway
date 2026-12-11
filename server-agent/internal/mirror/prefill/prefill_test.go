@@ -256,7 +256,7 @@ func newRunner(uv *fakeUV) *Runner {
 func run(t *testing.T, r *Runner, pr transfer.MirrorPrefillRun, base string) (transfer.MirrorPrefillResult, []transfer.MirrorPrefillResult) {
 	t.Helper()
 	var progress []transfer.MirrorPrefillResult
-	res := r.Run(context.Background(), pr, base, func(p transfer.MirrorPrefillResult) { progress = append(progress, p) })
+	res := r.Run(context.Background(), pr, base, nil, func(p transfer.MirrorPrefillResult) { progress = append(progress, p) })
 	return res, progress
 }
 
@@ -607,7 +607,7 @@ func TestPrefillUnsupportedType(t *testing.T) {
 	e := newEndpoint(t)
 	uv := &fakeUV{out: map[string]string{}}
 	res, _ := run(t, newRunner(uv), newRun(
-		transfer.MirrorPrefillEntry{Index: 0, Type: "apt", Spec: "curl"},
+		transfer.MirrorPrefillEntry{Index: 0, Type: "npm", Spec: "left-pad"},
 		pypiEntry(1, "s"),
 	), e.base())
 	want := transfer.MirrorPrefillEntryResult{Index: 0, State: "failed", Code: "mirror.prefill_type_unsupported", Message: "prefill does not support this source type"}
@@ -627,7 +627,7 @@ func TestPrefillCancelledRunFails(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	uv := &fakeUV{out: map[string]string{}}
-	res := newRunner(uv).Run(ctx, newRun(pypiEntry(0, "s")), e.base(), func(transfer.MirrorPrefillResult) {})
+	res := newRunner(uv).Run(ctx, newRun(pypiEntry(0, "s")), e.base(), nil, func(transfer.MirrorPrefillResult) {})
 	if res.State != "failed" || len(uv.recorded()) != 0 {
 		t.Fatalf("cancelled run %+v, resolver runs %d", res, len(uv.recorded()))
 	}
@@ -869,7 +869,7 @@ func TestPrefillCancelledDuringDownload(t *testing.T) {
 		<-e.stalled
 		cancel()
 	}()
-	res := newRunner(uv).Run(ctx, newRun(pypiEntry(0, "s"), pypiEntry(1, "s")), e.base(), func(transfer.MirrorPrefillResult) {})
+	res := newRunner(uv).Run(ctx, newRun(pypiEntry(0, "s"), pypiEntry(1, "s")), e.base(), nil, func(transfer.MirrorPrefillResult) {})
 	// The cancellation is not reported as an entry failure.
 	if res.State != "failed" || res.Code != "" || len(res.Entries) != 0 || len(uv.recorded()) != 1 {
 		t.Fatalf("cancelled run %+v, resolver runs %d", res, len(uv.recorded()))
@@ -883,7 +883,7 @@ func TestPrefillCancelledDuringResolveDoesNotWarn(t *testing.T) {
 	uv := &fakeUV{err: context.Canceled, hook: cancel}
 	r := newRunner(uv)
 	logs := logBuffer(r)
-	res := r.Run(ctx, newRun(pypiEntry(0, "s")), e.base(), func(transfer.MirrorPrefillResult) {})
+	res := r.Run(ctx, newRun(pypiEntry(0, "s")), e.base(), nil, func(transfer.MirrorPrefillResult) {})
 	if res.State != "failed" || res.Code != "" || len(res.Entries) != 0 {
 		t.Fatalf("run %+v", res)
 	}

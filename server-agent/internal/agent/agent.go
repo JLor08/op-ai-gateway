@@ -582,7 +582,8 @@ import (
 // unverified files).
 //
 // 0.31.0 -> 0.32.0 is the single bump for storage mirror phase 3 (the apt
-// and oci source types).
+// and oci source types; the optional setting mirror_tool_apt_get, file or
+// environment only).
 const Version = "0.32.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged

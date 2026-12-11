@@ -28,9 +28,20 @@
 // in X-OP-Mirror-Expect-SHA256. Endpoint answers map to entry codes in
 // answerCode.
 //
-// Options.Timeout bounds each uv call. Page and wheel fetches are bounded by
-// the run's context and by stall limits: the response header within
-// headerTimeout, then no read may wait longer than idleTimeout.
+// An apt entry is one package spec (apt.ValidPackageSpec) fetched by
+// apt-get with all its dependencies, on a Debian-family host only. The first
+// apt entry of a run writes the run's private apt-get tree (aptRun: a 0700
+// directory below Options.TempDir with its own apt.conf, sources.list
+// pointing at the run's apt sources on the endpoint, and state, removed
+// when the run ends) and runs "apt-get update" in it once; then each entry
+// runs "apt-get install --download-only". apt-get's fetches are not seen
+// here, so after each call the endpoint's new records (the fetched function
+// Run is given) of the run's apt sources are reported per source and
+// holder, and progress is published.
+//
+// Options.Timeout bounds each uv and apt-get call. Page and wheel fetches
+// are bounded by the run's context and by stall limits: the response header
+// within headerTimeout, then no read may wait longer than idleTimeout.
 //
 // Run state: a run is "failed" when it was cancelled (without a code; the
 // entry in progress is not reported), when it has entries and every one
@@ -85,6 +96,7 @@ const (
 	codeNoMatch         = "mirror.prefill_no_match"
 	codeMutablePath     = "mirror.mutable_path"
 	codeIntegrityFailed = "mirror.integrity_failed"
+	codeHostUnsupported = "mirror.prefill_host_unsupported"
 )
 
 // messages are the fixed English entry messages per code.
@@ -101,13 +113,15 @@ var messages = map[string]string{
 	codeNoMatch:         "no file matches the patterns",
 	codeMutablePath:     "the path is a moving pointer",
 	codeIntegrityFailed: "a file failed its hash check",
+	codeHostUnsupported: "the storage server is not a Debian-family host",
 }
 
 const (
 	typePyPI  = "pypi"
 	typeHF    = "huggingface"
 	typeFiles = "files"
-	// defaultTimeout bounds one uv call.
+	typeAPT   = "apt"
+	// defaultTimeout bounds one uv or apt-get call.
 	defaultTimeout = 30 * time.Minute
 	// headerTimeout bounds the wait for an endpoint answer's header.
 	headerTimeout = 120 * time.Second
@@ -138,8 +152,22 @@ type Options struct {
 	// never uses a proxy, waits at most headerTimeout for a header and
 	// follows redirects only on the endpoint's host.
 	HTTP *http.Client
-	// Timeout bounds one uv call; 0 means 30m.
+	// Timeout bounds one uv or apt-get call; 0 means 30m.
 	Timeout time.Duration
+	// AptGet is the absolute path of apt-get (mirror_tool_apt_get); "" means
+	// apt entries fail with mirror.prefill_tool_missing.
+	AptGet string
+	// DebianFamily reports whether the host is Debian-family (apt entries
+	// fail with mirror.prefill_host_unsupported elsewhere); nil means
+	// mirror.DebianFamily.
+	DebianFamily func() bool
+	// Euid is the effective user id; nil means os.Geteuid. As root, apt-get
+	// is told not to drop to its sandbox user, which could not write the
+	// run's private tree.
+	Euid func() int
+	// TempDir is where a run's apt-get tree is created; "" means
+	// os.TempDir().
+	TempDir string
 }
 
 // Runner resolves prefill runs. It satisfies serve.PrefillRunner.
@@ -159,6 +187,15 @@ func New(o Options) *Runner {
 	}
 	if o.Timeout <= 0 {
 		o.Timeout = defaultTimeout
+	}
+	if o.DebianFamily == nil {
+		o.DebianFamily = mirror.DebianFamily
+	}
+	if o.Euid == nil {
+		o.Euid = os.Geteuid
+	}
+	if o.TempDir == "" {
+		o.TempDir = os.TempDir()
 	}
 	return &Runner{opts: o, log: slog.Default(), idle: idleTimeout}
 }
@@ -180,9 +217,10 @@ func defaultClient() *http.Client {
 
 // Run resolves run against the internal endpoint at internalBase, entry by
 // entry in document order, calling progress with a "running" result after
-// each entry (and a huggingface entry after each file), and returns the
-// terminal result.
-func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
+// each entry (a huggingface entry also after each file, an apt entry after
+// each apt-get call), and returns the terminal result. fetched returns the
+// endpoint's records so far (nil = none); only apt entries read it.
+func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, fetched func() []mirror.FetchRecord, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
 	st := &runState{
 		res: transfer.MirrorPrefillResult{
 			RunID: run.RunID, State: stateRunning,
@@ -191,7 +229,8 @@ func (r *Runner) Run(ctx context.Context, run transfer.MirrorPrefillRun, interna
 		arts:     &artifacts{seen: map[string]bool{}, groups: map[string]int{}},
 		progress: progress,
 	}
-	env := &entryEnv{run: run, base: endpointBase(internalBase), arts: st.arts, fileDone: st.report}
+	env := &entryEnv{run: run, base: endpointBase(internalBase), arts: st.arts, fileDone: st.report, fetched: fetched, apt: &aptRun{}}
+	defer env.apt.remove()
 	py := sync.OnceValue(func() *pypiRun { return r.newPyPIRun(run, internalBase) }) // built on the first pypi entry
 	for _, e := range run.Entries {
 		if ctx.Err() != nil {
@@ -258,6 +297,18 @@ type entryEnv struct {
 	// fileDone reports progress after a file; false means the run is over
 	// its report bound and the entry must stop.
 	fileDone func() bool
+	// fetched returns the endpoint's records (nil = none).
+	fetched func() []mirror.FetchRecord
+	// apt is the run's apt-get state, prepared by its first apt entry.
+	apt *aptRun
+}
+
+// records returns the endpoint's records so far.
+func (env *entryEnv) records() []mirror.FetchRecord {
+	if env.fetched == nil {
+		return nil
+	}
+	return env.fetched()
 }
 
 // endpointBase parses the internal endpoint base; nil when it is not an
@@ -280,6 +331,8 @@ func (r *Runner) runEntry(ctx context.Context, e transfer.MirrorPrefillEntry, py
 		return r.hfEntry(ctx, env, e)
 	case typeFiles:
 		return r.filesEntry(ctx, env, e)
+	case typeAPT:
+		return r.aptEntry(ctx, env, e)
 	}
 	return codeTypeUnsupported
 }
@@ -543,10 +596,7 @@ func (r *Runner) compile(ctx context.Context, p *pypiRun, e transfer.MirrorPrefi
 		default:
 			r.log.Warn("mirror: prefill resolver failed", "run", p.runID, "entry", e.Index, "error", redact(err.Error()))
 		}
-		if len(stderr) > stderrLogBytes {
-			stderr = stderr[:stderrLogBytes]
-		}
-		r.log.Debug("mirror: prefill resolver stderr", "run", p.runID, "entry", e.Index, "stderr", redact(string(stderr)))
+		r.log.Debug("mirror: prefill resolver stderr", "run", p.runID, "entry", e.Index, "stderr", boundedOutput(stderr))
 		return nil, codeResolveFailed
 	}
 	return parsePins(out), ""
@@ -778,11 +828,29 @@ func normalizeProject(name string) string {
 	return strings.ToLower(separatorsRe.ReplaceAllString(name, "-"))
 }
 
-// tokenRe matches the secret part of an internal endpoint URL.
-var tokenRe = regexp.MustCompile(`/r/[^/\s"']+/`)
+// tokenRe matches the secret part of an internal endpoint URL; listFileRe
+// the same in the name apt-get gives a list file it fetched from such a URL
+// ("/" turned "_": 127.0.0.1:<port>_r_<token>_<source>_dists_...).
+var (
+	tokenRe    = regexp.MustCompile(`/r/[^/\s"']+/`)
+	listFileRe = regexp.MustCompile(`_r_[0-9a-fA-F]{64}_`)
+)
 
-// redact removes the run token of internal endpoint URLs from s.
-func redact(s string) string { return tokenRe.ReplaceAllString(s, "/r/<redacted>/") }
+// redact removes the run token of internal endpoint URLs and of apt-get list
+// file names from s.
+func redact(s string) string {
+	return listFileRe.ReplaceAllString(tokenRe.ReplaceAllString(s, "/r/<redacted>/"), "_r_<redacted>_")
+}
+
+// boundedOutput is a tool's output for the log: redacted first (so a cut
+// cannot leave part of a token unmatched), then at most stderrLogBytes.
+func boundedOutput(out []byte) string {
+	s := redact(string(out))
+	if len(s) > stderrLogBytes {
+		s = s[:stderrLogBytes]
+	}
+	return s
+}
 
 // artifacts collects the stored paths per (source, holder) in first-seen
 // order, each path once.

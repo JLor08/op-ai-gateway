@@ -3191,3 +3191,28 @@ func TestMirrorToolUVMustBeAbsolute(t *testing.T) {
 		t.Errorf("absolute mirror_tool_uv: Validate() = %v", err)
 	}
 }
+
+func TestMirrorToolAptGetAbsolute(t *testing.T) {
+	c := mirrorBase(t)
+	c.MirrorToolAptGet = "apt-get"
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "mirror_tool_apt_get") {
+		t.Errorf("relative mirror_tool_apt_get: Validate() = %v, want an error naming mirror_tool_apt_get", err)
+	}
+	c.MirrorToolAptGet = "/usr/bin/apt-get"
+	if err := c.Validate(); err != nil {
+		t.Errorf("absolute mirror_tool_apt_get: Validate() = %v", err)
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","mirror_tool_apt_get":" /usr/bin/apt-get "}`)
+	if cfg, err := Load([]string{"-config", path}, func(string) string { return "" }); err != nil || cfg.MirrorToolAptGet != "/usr/bin/apt-get" {
+		t.Errorf("file: %q, %v; want /usr/bin/apt-get", cfg.MirrorToolAptGet, err)
+	}
+	env := func(k string) string {
+		if k == "OP_AGENT_MIRROR_TOOL_APT_GET" {
+			return "/opt/apt/apt-get"
+		}
+		return ""
+	}
+	if cfg, err := Load([]string{"-config", path}, env); err != nil || cfg.MirrorToolAptGet != "/opt/apt/apt-get" {
+		t.Errorf("env over file: %q, %v; want /opt/apt/apt-get", cfg.MirrorToolAptGet, err)
+	}
+}

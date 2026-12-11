@@ -85,6 +85,12 @@ type Adapter interface {
 	Handler(env Env) http.Handler
 }
 
+// FetchRecord is one fetch a prefill run's internal endpoint answered 200:
+// the source, the holder (the X-OP-Mirror-Holder value it sent, "" for this
+// server's store) and the store key served (the answer's X-OP-Mirror-Key,
+// else the decoded path below the source).
+type FetchRecord struct{ Source, Holder, Key string }
+
 // Env is what an adapter's handler works with: the source, the shared cache
 // and the origin to record for fetched artifacts and metadata documents.
 type Env struct {

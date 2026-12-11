@@ -55,8 +55,11 @@ const (
 	kindStorage = "storage"
 )
 
-// toolUV is the prefill tool key of the pypi type.
-const toolUV = "uv"
+// The prefill tool keys: uv for the pypi type, apt-get for apt.
+const (
+	toolUV     = "uv"
+	toolAptGet = "apt-get"
+)
 
 // sourceNameRe is the wire rule for source names.
 var sourceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
@@ -72,6 +75,12 @@ type Options struct {
 	LocalMax int64
 	// ToolUV is the absolute path of uv (mirror_tool_uv; "" = none).
 	ToolUV string
+	// ToolAptGet is the absolute path of apt-get (mirror_tool_apt_get; "" =
+	// none). It is usable only on a Debian-family host.
+	ToolAptGet string
+	// DebianFamily reports whether the host is Debian-family; nil means
+	// mirror.DebianFamily (its /etc/os-release).
+	DebianFamily func() bool
 	// Adapters implement the source types this agent serves.
 	Adapters []mirror.Adapter
 	// PeerTLS returns the TLS config for another mirror server's listener
@@ -91,7 +100,10 @@ type Options struct {
 // PrefillRunner resolves one prefill run against the internal endpoint at
 // internalBase (http://127.0.0.1:<port>/r/<token>/; a source's paths are
 // below <internalBase><source>/). It reports progress through progress and
-// returns the run's terminal result.
+// returns the run's terminal result. fetched returns a copy of what the
+// endpoint served so far (mirror.FetchRecord: each GET answered 200, in
+// request order, each once, at most 20 000 per run), for a resolver tool
+// whose fetches the runner does not see itself (apt-get).
 //
 // A progress result must already be within transfer.BoundPrefillResult's
 // bound (prefill.Runner checks it before every call and ends the run when
@@ -104,7 +116,7 @@ type Options struct {
 // as progress reports them, assuming each group's list only grows, and once
 // more in full from the terminal result.
 type PrefillRunner interface {
-	Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult
+	Run(ctx context.Context, run transfer.MirrorPrefillRun, internalBase string, fetched func() []mirror.FetchRecord, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult
 }
 
 // Service is the storage-side mirror. It implements transfer.Consumer.
@@ -163,6 +175,9 @@ func New(o Options) (*Service, error) {
 	}
 	if o.Now == nil {
 		o.Now = time.Now
+	}
+	if o.DebianFamily == nil {
+		o.DebianFamily = mirror.DebianFamily
 	}
 	adapters := map[string]mirror.Adapter{}
 	for _, a := range o.Adapters {
@@ -319,12 +334,19 @@ func (s *Service) Caps() *sample.MirrorCaps {
 }
 
 // toolUsable reports whether the configured path of a prefill tool is an
-// absolute path to an existing file.
+// absolute path to an existing file, for apt-get on a Debian-family host.
 func (s *Service) toolUsable(tool string) bool {
-	if tool != toolUV {
-		return false
+	switch tool {
+	case toolUV:
+		return regularFileAt(s.opts.ToolUV)
+	case toolAptGet:
+		return regularFileAt(s.opts.ToolAptGet) && s.opts.DebianFamily()
 	}
-	p := s.opts.ToolUV
+	return false
+}
+
+// regularFileAt reports whether p is an absolute path to a regular file.
+func regularFileAt(p string) bool {
 	if p == "" || !filepath.IsAbs(p) {
 		return false
 	}
@@ -459,14 +481,14 @@ func (s *Service) runPrefill(ctx context.Context, j *job[transfer.MirrorPrefillR
 	if s.opts.Prefill == nil {
 		return prefillResult(run.RunID, stateFailed, codePrefillToolMissing)
 	}
-	base, stop, err := s.startInternal(run.RunID, run.Sources)
+	ir, stop, err := s.startInternal(run.RunID, run.Sources)
 	if err != nil {
 		s.log.Warn("mirror: internal endpoint failed to start", "run", run.RunID, "error", err)
 		return prefillResult(run.RunID, stateFailed, codeIOFailed)
 	}
 	defer stop()
 	marked := map[string]int{} // source → paths of its holderless group marked
-	res := s.opts.Prefill.Run(ctx, run, base, func(p transfer.MirrorPrefillResult) {
+	res := s.opts.Prefill.Run(ctx, run, ir.base, ir.fetched, func(p transfer.MirrorPrefillResult) {
 		// Within the bound by the PrefillRunner contract.
 		p = clonePrefill(p, run.RunID)
 		s.markReported(p.Artifacts, marked)

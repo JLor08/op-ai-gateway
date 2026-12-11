@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/apt"
 	"op-ai-server-agent/internal/mirror/files"
 	"op-ai-server-agent/internal/mirror/oci"
 	"op-ai-server-agent/internal/mirror/pypi"
@@ -622,7 +623,7 @@ type fakeRunner struct {
 	bases []string
 }
 
-func (f *fakeRunner) Run(_ context.Context, run transfer.MirrorPrefillRun, base string, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
+func (f *fakeRunner) Run(_ context.Context, run transfer.MirrorPrefillRun, base string, _ func() []mirror.FetchRecord, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
 	f.mu.Lock()
 	f.runs = append(f.runs, run.RunID)
 	f.bases = append(f.bases, base)
@@ -907,7 +908,7 @@ func TestFillWithoutPeerKeySkipsHolder(t *testing.T) {
 // size set per run id.
 type sizedRunner struct{ sizes map[string]int }
 
-func (f *sizedRunner) Run(_ context.Context, run transfer.MirrorPrefillRun, _ string, _ func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
+func (f *sizedRunner) Run(_ context.Context, run transfer.MirrorPrefillRun, _ string, _ func() []mirror.FetchRecord, _ func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
 	path := wheelPath("1.0") + strings.Repeat("x", 900)
 	var paths []string
 	for size := 0; size < f.sizes[run.RunID]; size += len(path) + 3 {
@@ -1248,5 +1249,71 @@ func TestFillOCITagAndBlobs(t *testing.T) {
 		if a.status != http.StatusOK || a.header.Get("Docker-Content-Digest") != digest {
 			t.Fatalf("filled %s: %d %v", path, a.status, a.header)
 		}
+	}
+}
+
+// TestToolUsableAptGet: apt-get is usable when its configured path is an
+// absolute regular file and the host is Debian-family.
+func TestToolUsableAptGet(t *testing.T) {
+	aptGet := filepath.Join(t.TempDir(), "apt-get")
+	if err := os.WriteFile(aptGet, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name   string
+		tool   string
+		debian bool
+		want   bool
+	}{
+		{"usable", aptGet, true, true},
+		{"not a Debian-family host", aptGet, false, false},
+		{"unset", "", true, false},
+		{"relative", "apt-get", true, false},
+		{"missing", filepath.Join(t.TempDir(), "apt-get"), true, false},
+		{"a directory", t.TempDir(), true, false},
+	} {
+		e := newSvc(t, func(o *Options) {
+			o.Adapters = []mirror.Adapter{pypi.New(), apt.New()}
+			o.ToolAptGet = c.tool
+			o.DebianFamily = func() bool { return c.debian }
+		})
+		if got, ok := e.s.Caps().Tools["apt-get"]; !ok || got != c.want {
+			t.Errorf("%s: Tools = %v, want apt-get %v", c.name, e.s.Caps().Tools, c.want)
+		}
+	}
+}
+
+// recordsRunner fetches paths from the internal endpoint and reports the
+// endpoint's records as its artifacts.
+type recordsRunner struct{ paths []string }
+
+func (f *recordsRunner) Run(_ context.Context, run transfer.MirrorPrefillRun, base string, fetched func() []mirror.FetchRecord, _ func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
+	res := transfer.MirrorPrefillResult{RunID: run.RunID, State: "done", Entries: []transfer.MirrorPrefillEntryResult{{Index: 0, State: "ok"}}}
+	for _, p := range f.paths {
+		resp, err := http.Get(base + p)
+		if err != nil {
+			return transfer.MirrorPrefillResult{RunID: run.RunID, State: "failed"}
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	for _, r := range fetched() {
+		res.Artifacts = append(res.Artifacts, transfer.MirrorArtifacts{Source: r.Source, HolderServerID: r.Holder, Paths: []string{r.Key}})
+	}
+	return res
+}
+
+// TestPrefillRunnerGetsTheEndpointsRecords: the runner's fetched function
+// is the run's internal endpoint's record.
+func TestPrefillRunnerGetsTheEndpointsRecords(t *testing.T) {
+	runner := &recordsRunner{paths: []string{"pypi/" + wheelPath("1.0"), "pypi/files/nope"}}
+	e := newSvc(t, func(o *Options) { o.Prefill = runner })
+	m := section(true)
+	m.Prefill = []transfer.MirrorPrefillRun{{RunID: "pre-1", Sources: []transfer.MirrorRouteSource{{Name: "pypi", Type: "pypi"}}}}
+	e.s.Apply(docOf(m))
+	r := waitReport(t, e.s, func(m *transfer.MirrorReport) bool { return len(m.Prefill) == 1 && m.Prefill[0].State != "running" })
+	want := []transfer.MirrorArtifacts{{Source: "pypi", Paths: []string{wheelPath("1.0")}}}
+	if p := r.Prefill[0]; p.State != "done" || len(p.Artifacts) != 1 || p.Artifacts[0].Source != "pypi" || !slices.Equal(p.Artifacts[0].Paths, want[0].Paths) {
+		t.Fatalf("prefill result %+v", p)
 	}
 }
