@@ -137,6 +137,8 @@ type auth struct {
 	learned  map[string]challenge
 	warnedOn map[string]bool
 	flights  map[tokenKey]*tokenFlight
+	// onJoin, when set (tests), is called when a caller joins a flight.
+	onJoin func()
 }
 
 // tokenFlight is one in-progress token fetch the concurrent callers share.
@@ -260,6 +262,9 @@ func (a *auth) fetchToken(ctx context.Context, env mirror.Env, repo string, ch c
 		}()
 	}
 	a.mu.Unlock()
+	if ok && a.onJoin != nil {
+		a.onJoin()
+	}
 	select {
 	case <-fl.done:
 		return fl.tok, fl.err

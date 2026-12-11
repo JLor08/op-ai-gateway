@@ -354,20 +354,39 @@ func TestTokenRedirectNotFollowed(t *testing.T) {
 	}
 }
 
+// blockingRig answers token requests only after release is closed and
+// signals each request on started; onJoin signals on joined.
+func blockingRig(t *testing.T) (r *testRig, started chan struct{}, joined chan struct{}, release chan struct{}) {
+	t.Helper()
+	started, joined, release = make(chan struct{}, 16), make(chan struct{}, 16), make(chan struct{})
+	r = newRig(t, false, func(*http.Request) (int, string) {
+		started <- struct{}{}
+		<-release
+		return 200, `{"token":"t"}`
+	})
+	r.a.onJoin = func() { joined <- struct{}{} }
+	return r, started, joined, release
+}
+
 func TestTokenSingleFlight(t *testing.T) {
-	release := make(chan struct{})
-	r := newRig(t, false, func(*http.Request) (int, string) { <-release; return 200, `{"token":"t"}` })
+	r, started, joined, release := blockingRig(t)
 	var wg sync.WaitGroup
-	for range 5 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if tok, err := r.a.refresh(context.Background(), r.env, "a", dockerChallenge); err != nil || tok != "t" {
-				t.Errorf("tok=%q err=%v", tok, err)
-			}
-		}()
+	call := func() {
+		defer wg.Done()
+		if tok, err := r.a.refresh(context.Background(), r.env, "a", dockerChallenge); err != nil || tok != "t" {
+			t.Errorf("tok=%q err=%v", tok, err)
+		}
 	}
-	time.Sleep(200 * time.Millisecond)
+	wg.Add(1)
+	go call()
+	<-started
+	for range 4 {
+		wg.Add(1)
+		go call()
+	}
+	for range 4 {
+		<-joined
+	}
 	close(release)
 	wg.Wait()
 	if n := r.ft.count(); n != 1 {
@@ -375,32 +394,21 @@ func TestTokenSingleFlight(t *testing.T) {
 	}
 }
 
-func TestWarnedSetBounded(t *testing.T) {
-	r := newRig(t, false, okToken(`{}`))
-	for i := range maxWarned + 50 {
-		r.a.warnRefused("hub", &url.URL{Host: fmt.Sprintf("h%d.example", i)})
-	}
-	if len(r.a.warnedOn) > maxWarned {
-		t.Fatalf("warnedOn = %d", len(r.a.warnedOn))
-	}
-}
-
 func TestTokenSingleFlightLeaderCancelled(t *testing.T) {
-	release := make(chan struct{})
-	r := newRig(t, false, func(*http.Request) (int, string) { <-release; return 200, `{"token":"t"}` })
+	r, started, joined, release := blockingRig(t)
 	lctx, cancel := context.WithCancel(context.Background())
 	leaderErr := make(chan error, 1)
 	go func() {
 		_, err := r.a.refresh(lctx, r.env, "a", dockerChallenge)
 		leaderErr <- err
 	}()
-	time.Sleep(100 * time.Millisecond)
+	<-started
 	waiter := make(chan string, 1)
 	go func() {
 		tok, _ := r.a.refresh(context.Background(), r.env, "a", dockerChallenge)
 		waiter <- tok
 	}()
-	time.Sleep(100 * time.Millisecond)
+	<-joined
 	cancel()
 	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
 		t.Fatalf("leader err = %v", err)
@@ -411,5 +419,15 @@ func TestTokenSingleFlightLeaderCancelled(t *testing.T) {
 	}
 	if n := r.ft.count(); n != 1 {
 		t.Fatalf("requests = %d", n)
+	}
+}
+
+func TestWarnedSetBounded(t *testing.T) {
+	r := newRig(t, false, okToken(`{}`))
+	for i := range maxWarned + 50 {
+		r.a.warnRefused("hub", &url.URL{Host: fmt.Sprintf("h%d.example", i)})
+	}
+	if len(r.a.warnedOn) > maxWarned {
+		t.Fatalf("warnedOn = %d", len(r.a.warnedOn))
 	}
 }
