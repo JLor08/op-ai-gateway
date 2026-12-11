@@ -1091,13 +1091,14 @@ page (which replaces the local one) and a Hugging Face file against the holder's
 `files` file against the holder's `X-OP-Mirror-SHA256`, copying its unverified mark. An apt fill
 takes the paths in the order the resolver recorded them, so the release and index files (by-hash
 keys) arrive before the pool files, and the filling server's pool lookups read the `Packages`
-files the fill already wrote; an OCI fill takes the manifests by digest and the blobs, each
-verified against its digest. A path may
-carry a query (a Hugging Face tree page key): it is split at the first `?` and sent as the query.
-A path already stored as **meta** (a revision document or tree page) is taken from the holder
-again, so the fill replicates the holder's copy; without a holder, or when the holder fails, the
-local copy counts. Paths the holder does not have count as the fill's failures, and the next run
-fills them again.
+files the fill already wrote; an OCI fill takes a prefilled image's tag manifest (a meta entry,
+so the holder's copy, stored with its digest copy and served with the holder's
+`Docker-Content-Digest`), its manifests by digest and its blobs, each digest path verified
+against its digest. A path may carry a query (a Hugging Face tree page key): it is split at the
+first `?` and sent as the query. A path already stored as **meta** (a revision document, tree
+page or tag manifest) is taken from the holder again, so the fill replicates the holder's copy;
+without a holder, or when the holder fails, the local copy counts. Paths the holder does not
+have count as the fill's failures, and the next run fills them again.
 
 **States and codes.** A run moves `queued → resolving → filling → done | failed`. Codes:
 `mirror.resolver_lost` (the resolver lost eligibility), `mirror.prefill_too_large` (more than
@@ -1359,11 +1360,8 @@ serves a source. There is no linger.
   challenges with `Basic` is not supported. Only Docker Hub is configured through Docker's
   `registry-mirrors` (Docker consults it for Docker Hub alone); every other registry is pulled by
   its rewritten reference `127.0.0.1:<port>/<image>`. containerd's `hosts.toml` and podman's
-  `registries.conf` are not written. A prefill run reports an image's manifests by digest and its
-  blobs, not its tag, so a fill copies no tag manifest: offline, a pull by tag on a filled server
-  is a miss there and is answered by a server that holds the tag (the forwarder fails over on the
-  miss). Docker Hub's anonymous pull limits apply to the storage server's address; a
-  `credential_env` raises them.
+  `registries.conf` are not written. Docker Hub's anonymous pull limits apply to the storage
+  server's address; a `credential_env` raises them.
 - **Setup:** a profile holds at most 16 `apt` and 16 `oci` sources. `mirror-setup` never restarts
   Docker, and a `daemon.json` that is not a plain JSON object file is not changed.
 - No sync between storage servers: the `sync` column of `mirror_sources` exists unused (the

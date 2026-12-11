@@ -16182,8 +16182,7 @@ and a `Packages` file is parsed again after eviction or a restart. The agent gai
 server's address; a `credential_env` (`OP_MIRROR_CRED_*`, `user:token`) raises them and reaches the
 token realm only. An older agent cannot restore a version 3 setup state and refuses it. A by-hash
 request for a superseded release's index is a `404` during a release roll-over, a newer `.deb` an
-older held `Packages` does not list is a `404` without failover, a fill copies no tag manifest,
-and `tags/list`, `_catalog`, referrers, pushes, `Basic` challenges, containerd and podman
+older held `Packages` does not list is a `404` without failover, and `tags/list`, `_catalog`, referrers, pushes, `Basic` challenges, containerd and podman
 configuration and source packages are not covered.
 
 → [Storage Mirror](cross-cutting/storage-mirror.md),
