@@ -189,13 +189,16 @@ type aptEnv struct {
 	// shift stores an entry already aged by that much (the cache judges
 	// freshness by the real clock).
 	shift atomic.Int64
-	dir   string
-	st    *store.Store
-	cache *mirror.Cache
-	a     adapter
-	h     http.Handler
-	src   mirror.Source
-	fx    fixture
+	// frozen, when not 0, stops the store's clock at that Unix nano time,
+	// so entries stored meanwhile carry equal FetchedAt stamps.
+	frozen atomic.Int64
+	dir    string
+	st     *store.Store
+	cache  *mirror.Cache
+	a      adapter
+	h      http.Handler
+	src    mirror.Source
+	fx     fixture
 }
 
 func testSource() mirror.Source {
@@ -235,7 +238,12 @@ func (e *aptEnv) publish(fx fixture) {
 // open opens the store on the env's directory and a new adapter over it.
 func (e *aptEnv) open() {
 	e.t.Helper()
-	now := func() time.Time { return time.Now().Add(time.Duration(e.shift.Load())) }
+	now := func() time.Time {
+		if f := e.frozen.Load(); f != 0 {
+			return time.Unix(0, f)
+		}
+		return time.Now().Add(time.Duration(e.shift.Load()))
+	}
 	st, err := store.Open(e.dir, store.Options{Now: now, Logger: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		e.t.Fatal(err)
@@ -439,6 +447,26 @@ func TestAptReleasePairRefresh(t *testing.T) {
 	wantStatus(t, e.get(releaseKey), http.StatusOK)
 	if got := e.up.seen()[4:]; !slices.Equal(got, []string{releaseKey, gpgKey}) {
 		t.Fatalf("renewed Release: upstream saw %v, want Release then Release.gpg", got)
+	}
+}
+
+// TestAptReleasePairTieIsAPair: a Release and a signature stored with
+// equal FetchedAt stamps (a coarse clock) are a matching pair: the
+// signature is not fetched again while both are fresh.
+func TestAptReleasePairTieIsAPair(t *testing.T) {
+	e := newAptEnv(t, true)
+	e.frozen.Store(time.Now().Add(-time.Minute).UnixNano())
+	wantStatus(t, e.get(releaseKey), http.StatusOK)
+	e.frozen.Store(0)
+	r, _ := e.st.Lookup(e.src.Name, releaseKey)
+	g, _ := e.st.Lookup(e.src.Name, gpgKey)
+	if !r.FetchedAt.Equal(g.FetchedAt) {
+		t.Fatalf("stamps differ: %v %v", r.FetchedAt, g.FetchedAt)
+	}
+	wantStatus(t, e.get(gpgKey), http.StatusOK)
+	wantStatus(t, e.get(releaseKey), http.StatusOK)
+	if n := e.up.count(); n != 2 {
+		t.Fatalf("a tied pair was fetched again: upstream saw %v", e.up.seen())
 	}
 }
 

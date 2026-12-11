@@ -497,7 +497,7 @@ without an empty, `.` or `..` segment, and carries no query; anything else is
 | Route | Behaviour |
 |---|---|
 | `dists/<suite>/InRelease` | Passed through byte for byte; fresh for 5 min, then refreshed; offline, or when the refresh fails, the stored copy whatever its age |
-| `dists/<suite>/Release`, `dists/<suite>/Release.gpg` | The same, **refreshed as a pair**: a request for either refreshes `Release` first, then `Release.gpg`, and a stored signature fetched no later than its `Release` is refreshed whatever its age, so a renewed `Release` never goes out with an older signature |
+| `dists/<suite>/Release`, `dists/<suite>/Release.gpg` | The same, **refreshed as a pair**: a request for either refreshes `Release` first, then `Release.gpg`, and a stored signature fetched before its `Release` is refreshed whatever its age, so a renewed `Release` never goes out with an older signature (equal stamps are a matching pair: every signature fetch follows the `Release` read) |
 | `dists/<suite>/<path>` | An index file the suite's release lists in its `SHA256` section, served from its by-hash key (below) and checked against the listed hash. A path the release does not list (an architecture or component the client added, `Contents-*` of a release without them, `Packages.zst`) is a plain `404` without an upstream request, and nothing is stored |
 | `dists/<suite>/[<dir>/]by-hash/SHA256/<hex>` | The same content, when the suite's release lists a file of `<dir>` with that hash; any other hash is a plain `404` without an upstream request |
 | `pool/…/<file>.deb` (also `.udeb`, `.ddeb`) | A package file a held `Packages` file lists (below), checked against its SHA-256 |

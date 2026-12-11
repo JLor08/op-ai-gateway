@@ -89,16 +89,17 @@ func (h *handler) serveRelease(w http.ResponseWriter, r *http.Request, suite str
 }
 
 // serveReleasePair answers Release or Release.gpg (asked), refreshing them
-// as a pair: Release first, then Release.gpg. A stored signature fetched no
-// later than the Release it belongs to is refreshed whatever its age, so a
-// renewed Release always comes with its signature. The comparison is of the
-// two entries' FetchedAt stamps, both set by the store's clock; no clock is
-// read here.
+// as a pair: Release first, then Release.gpg. A stored signature fetched
+// before the Release it belongs to is refreshed whatever its age, so a
+// renewed Release always comes with its signature. Every signature fetch
+// runs here after the Release read, so equal stamps (a coarse clock) are a
+// matching pair. The comparison is of the two entries' FetchedAt stamps,
+// both set by the store's clock; no clock is read here.
 func (h *handler) serveReleasePair(w http.ResponseWriter, r *http.Request, suite, asked string) {
 	e, body, err := h.meta(r.Context(), releaseKeyName(suite, nameRelease), releaseTTL)
 	gpgKey := releaseKeyName(suite, nameGPG)
 	gpgTTL := releaseTTL
-	if g, ok := heldIf(err == nil, h.env, gpgKey); ok && !g.FetchedAt.After(e.FetchedAt) {
+	if g, ok := heldIf(err == nil, h.env, gpgKey); ok && g.FetchedAt.Before(e.FetchedAt) {
 		gpgTTL = 0 // older than its Release: refresh
 	}
 	if err == nil || asked == nameGPG {
