@@ -50,12 +50,14 @@ func docWith(sec *transfer.MirrorClientSection) transfer.Document {
 }
 
 // Test ports come from below every system's ephemeral port range (Linux
-// starts at 32768, macOS and Windows at 49152). The kernel never hands such
-// a port to a listener on port 0 or to an outgoing connection, so a port
-// found free here stays free until the test binds it. Ports picked from the
-// ephemeral range did not: under a full "go test ./..." other processes'
-// listeners took a port between the check and the bind (and after a
-// listener closed it), so a test reached a stranger's listener.
+// starts at 32768, macOS and Windows at 49152), so the kernel never hands
+// one to a listener on port 0 or to an outgoing connection, and they are
+// reserved per process (testPorts). That avoids the collisions ports picked
+// from the ephemeral range had: under a full "go test ./..." other
+// processes' port-0 listeners took a port between the check and the bind
+// (and after a listener closed it), so a test reached a stranger's
+// listener. It does not guard against a process that binds fixed ports in
+// this range, such as a concurrent run of these same tests elsewhere.
 const (
 	testPortLow  = 20000
 	testPortHigh = 32000

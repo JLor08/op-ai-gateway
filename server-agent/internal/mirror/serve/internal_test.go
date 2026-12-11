@@ -4,6 +4,7 @@
 package serve
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -641,11 +642,12 @@ func TestInternalFetchedWaitsForHandlers(t *testing.T) {
 	defer releaseHold()
 	releaseHold2 := sync.OnceFunc(func() { close(hold2) })
 	defer releaseHold2()
-	got := make(chan []byte, 1)
-	go func() { a := do(t, http.MethodGet, ir.base+"apt/pool/held.deb", "", nil); got <- a.body }()
+	// The goroutines only report: the test fails on its own goroutine.
+	got := make(chan getResult, 1)
+	go func() { got <- getBody(ir.base + "apt/pool/held.deb") }()
 	// The client has the whole body while the handler still runs.
-	if b := <-got; string(b) != "body" {
-		t.Fatalf("body %q", b)
+	if g := <-got; g.err != nil || string(g.body) != "body" {
+		t.Fatalf("body %q, %v", g.body, g.err)
 	}
 	<-wrote
 	records := make(chan []mirror.FetchRecord, 1)
@@ -665,13 +667,38 @@ func TestInternalFetchedWaitsForHandlers(t *testing.T) {
 	ir.mu.Lock()
 	ir.settle = 100 * time.Millisecond
 	ir.mu.Unlock()
-	go func() { do(t, http.MethodGet, ir.base+"apt/pool/stuck.deb", "", nil) }()
+	stuck := make(chan getResult, 1)
+	go func() { stuck <- getBody(ir.base + "apt/pool/stuck.deb") }()
 	<-wrote2
 	start := time.Now()
 	if r := ir.fetched(); !slices.Equal(r, want) || time.Since(start) > 5*time.Second {
 		t.Fatalf("records %+v after %v", r, time.Since(start))
 	}
 	releaseHold2()
+	if g := <-stuck; g.err != nil || string(g.body) != "body" {
+		t.Fatalf("stuck answer %q, %v", g.body, g.err)
+	}
+}
+
+// getResult is a GET's body or error, sent from a goroutine to the test.
+type getResult struct {
+	body []byte
+	err  error
+}
+
+// getBody GETs u and reads the whole body. It never fails the test, so a
+// goroutine may call it.
+func getBody(u string) getResult {
+	resp, err := http.Get(u)
+	if err != nil {
+		return getResult{err: err}
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err == nil && resp.StatusCode != http.StatusOK {
+		err = errors.New("status " + resp.Status)
+	}
+	return getResult{body: b, err: err}
 }
 
 // TestInternalRecordsOnlyFullBodies: an answer whose body did not reach the
