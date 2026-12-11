@@ -5,6 +5,7 @@ package prefill
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -303,5 +304,31 @@ func TestPrefillErrorCodeReadsOCIDetail(t *testing.T) {
 	}
 	if got := errorCode(strings.NewReader(`{"errors":[]}`)); got != "" {
 		t.Fatalf("code %q", got)
+	}
+}
+
+func TestOCIEntryPlatformManifestTooLarge(t *testing.T) {
+	im, e := newOCIImage(), newRouted(t)
+	im.serve(e, "dockerhub", "library/ubuntu", "24.04")
+	big := `{"schemaVersion":2,"pad":"` + strings.Repeat("x", 4<<20) + `"}`
+	e.set("dockerhub/"+oci.ManifestKey("library/ubuntu", im.amd64D), answer{header: map[string]string{"Content-Type": ociImageType}, body: big})
+	res, _ := run(t, newHTTPRunner(), ociRun("", "ubuntu:24.04"), e.base())
+	wantCode(t, res, 0, codeUpstreamFailed)
+	if len(e.requestsWith("dockerhub/v2/library/ubuntu/blobs/")) != 0 {
+		t.Fatalf("blobs fetched: %q", e.requests())
+	}
+}
+
+func TestOCIEntryCancelledDuringBlobsIsTheRunsCancel(t *testing.T) {
+	im, e := newOCIImage(), newRouted(t)
+	im.serve(e, "dockerhub", "library/ubuntu", "24.04")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	res := newHTTPRunner().Run(ctx, ociRun("", "ubuntu:24.04", "ubuntu:24.04"), e.base(), nil, func(transfer.MirrorPrefillResult) { cancel() })
+	if res.State != "failed" || res.Code != "" || len(res.Entries) != 0 {
+		t.Fatalf("cancelled run %+v", res)
+	}
+	if n := len(e.requestsWith("dockerhub/v2/library/ubuntu/blobs/")); n != 1 {
+		t.Fatalf("%d blob requests after the cancel", n)
 	}
 }

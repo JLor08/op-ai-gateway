@@ -127,7 +127,7 @@ func (r *Runner) hfEntry(ctx context.Context, env *entryEnv, e transfer.MirrorPr
 // commit reads the revision document and returns its commit id.
 func (h *hfFetch) commit(ctx context.Context, rev string) (sha, code string) {
 	u := h.srcURL + "api/" + h.kind + "/" + h.repo + "/revision/" + url.PathEscape(rev)
-	ans, code := h.r.fetchDoc(ctx, h.env.run.RunID, u, nil)
+	ans, code := h.r.fetchDoc(ctx, h.env.run.RunID, u, nil, 0)
 	if code != "" {
 		return "", code
 	}
@@ -177,7 +177,7 @@ func (h *hfFetch) listing(ctx context.Context, sha string) ([]string, string) {
 			return nil, codeUpstreamFailed
 		}
 		seen[key] = true
-		ans, code := h.r.fetchDoc(ctx, h.env.run.RunID, next.String(), nil)
+		ans, code := h.r.fetchDoc(ctx, h.env.run.RunID, next.String(), nil, 0)
 		if code != "" {
 			return nil, code
 		}

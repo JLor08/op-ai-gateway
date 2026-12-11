@@ -423,9 +423,12 @@ type docAnswer struct {
 	header http.Header
 }
 
-// fetchDoc reads a metadata document (at most maxPageBytes), requested with
-// header, and returns it, or the entry code of the failure.
-func (r *Runner) fetchDoc(ctx context.Context, runID, u string, header http.Header) (docAnswer, string) {
+// fetchDoc reads a metadata document (at most limit bytes, 0 = maxPageBytes),
+// requested with header, and returns it, or the entry code of the failure.
+func (r *Runner) fetchDoc(ctx context.Context, runID, u string, header http.Header, limit int) (docAnswer, string) {
+	if limit <= 0 {
+		limit = maxPageBytes
+	}
 	resp, body, done, err := r.get(ctx, u, header)
 	if err != nil {
 		r.log.Debug("mirror: prefill document fetch failed", "run", runID, "error", redact(err.Error()))
@@ -436,8 +439,8 @@ func (r *Runner) fetchDoc(ctx context.Context, runID, u string, header http.Head
 		r.log.Debug("mirror: prefill document refused", "run", runID, "url", redact(u), "status", resp.StatusCode)
 		return docAnswer{}, code
 	}
-	raw, err := io.ReadAll(io.LimitReader(body, maxPageBytes+1))
-	if err != nil || len(raw) > maxPageBytes {
+	raw, err := io.ReadAll(io.LimitReader(body, int64(limit)+1))
+	if err != nil || len(raw) > limit {
 		r.log.Debug("mirror: prefill document unreadable", "run", runID, "url", redact(u))
 		return docAnswer{}, codeUpstreamFailed
 	}

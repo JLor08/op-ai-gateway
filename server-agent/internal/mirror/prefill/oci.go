@@ -69,7 +69,7 @@ type ociManifest struct {
 // isIndex reports whether m is an index (manifest list).
 func (m ociManifest) isIndex(ctype string) bool {
 	switch mt := firstNonEmpty(bareType(ctype), m.MediaType); mt {
-	case oci.ManifestMediaTypes[0], oci.ManifestMediaTypes[1]:
+	case oci.MediaTypeIndex, oci.MediaTypeManifestList:
 		return true
 	case "":
 		return len(m.Manifests) > 0
@@ -173,12 +173,12 @@ type manifestAnswer struct {
 // manifest reads the manifest ref and reports it under its own key.
 func (o *ociFetch) manifest(ctx context.Context, ref string) (manifestAnswer, string) {
 	key := oci.ManifestKey(o.name, ref)
-	ans, code := o.r.fetchDoc(ctx, o.env.run.RunID, o.srcURL+key, http.Header{"Accept": {strings.Join(oci.ManifestMediaTypes, ", ")}})
+	ans, code := o.r.fetchDoc(ctx, o.env.run.RunID, o.srcURL+key, http.Header{"Accept": {strings.Join(oci.ManifestMediaTypes, ", ")}}, maxManifestBytes)
 	if code != "" {
 		return manifestAnswer{}, code
 	}
 	var a manifestAnswer
-	if len(ans.body) > maxManifestBytes || json.Unmarshal(ans.body, &a.m) != nil {
+	if json.Unmarshal(ans.body, &a.m) != nil {
 		o.r.log.Debug("mirror: prefill manifest unusable", "run", o.env.run.RunID, "name", o.name)
 		return manifestAnswer{}, codeUpstreamFailed
 	}

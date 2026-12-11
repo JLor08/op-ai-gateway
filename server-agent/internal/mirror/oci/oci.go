@@ -34,12 +34,18 @@ const (
 	DockerHubDomain = "docker.io"
 )
 
+// The index (manifest list) media types.
+const (
+	MediaTypeIndex        = "application/vnd.oci.image.index.v1+json"
+	MediaTypeManifestList = "application/vnd.docker.distribution.manifest.list.v2+json"
+)
+
 // ManifestMediaTypes are the manifest media types the mirror asks the
 // registry for (the upstream Accept, in this order) and the only ones it
 // stores and serves.
 var ManifestMediaTypes = []string{
-	"application/vnd.oci.image.index.v1+json",
-	"application/vnd.docker.distribution.manifest.list.v2+json",
+	MediaTypeIndex,
+	MediaTypeManifestList,
 	"application/vnd.oci.image.manifest.v1+json",
 	"application/vnd.docker.distribution.manifest.v2+json",
 }
