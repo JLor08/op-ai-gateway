@@ -7,30 +7,16 @@ import (
 	"context"
 	"errors"
 	"op-ai-server-agent/internal/mirror/apt"
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 )
 
 // aptPath is apt-get's whole PATH: the system directories only.
 const aptPath = "/usr/sbin:/usr/bin:/sbin:/bin"
-
-// defaultArch is the apt type's default target architecture.
-const defaultArch = "amd64"
-
-// The rules for what goes into the private apt.conf and sources.list: the
-// apt type's descriptor patterns, checked again here so no value of the run
-// can add a line, an option or a quote to either file.
-var (
-	codenameRe    = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
-	archRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
-	componentRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9/-]{0,63}$`)
-	suiteSuffixRe = regexp.MustCompile(`^(-[a-z][a-z0-9-]{0,30})?$`)
-	sourceNameRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
-)
 
 // aptIndexTargets enables the optional indexes a stock Ubuntu client fetches
 // besides Packages and Translation: command-not-found's Commands files and
@@ -176,14 +162,14 @@ func (r *Runner) aptPrepare(ctx context.Context, env *entryEnv, index int) strin
 // fetch the packages.
 func aptSourcesList(run transfer.MirrorPrefillRun, base string) (arch, list string, names map[string]bool, reason string) {
 	codename := run.Target[apt.TargetCodename]
-	if !codenameRe.MatchString(codename) {
+	if !apt.ValidCodename(codename) {
 		return "", "", nil, "the target codename is not valid"
 	}
 	arch = run.Target[apt.TargetArch]
 	if arch == "" {
-		arch = defaultArch
+		arch = apt.DefaultArch
 	}
-	if !archRe.MatchString(arch) {
+	if !apt.ValidArch(arch) {
 		return "", "", nil, "the target architecture is not valid"
 	}
 	var b strings.Builder
@@ -204,21 +190,17 @@ func aptSourcesList(run transfer.MirrorPrefillRun, base string) (arch, list stri
 
 // aptSourceLines are the sources.list lines of one apt source.
 func aptSourceLines(s transfer.MirrorRouteSource, codename, arch, base string) (string, string) {
-	if !sourceNameRe.MatchString(s.Name) {
+	if !clientcfg.ValidSourceName(s.Name) {
 		return "", "an apt source name is not valid"
 	}
-	comps := strings.Split(s.Config[apt.ComponentsField], ",")
-	for _, c := range comps {
-		if !componentRe.MatchString(c) {
-			return "", "the components of apt source " + s.Name + " are not valid"
-		}
+	if !apt.ValidComponents(s.Config[apt.ComponentsField]) {
+		return "", "the components of apt source " + s.Name + " are not valid"
 	}
 	suffixes := s.Config[apt.SuiteSuffixesField]
-	for _, suf := range strings.Split(suffixes, ",") {
-		if !suiteSuffixRe.MatchString(suf) {
-			return "", "the suite suffixes of apt source " + s.Name + " are not valid"
-		}
+	if !apt.ValidSuiteSuffixes(suffixes) {
+		return "", "the suite suffixes of apt source " + s.Name + " are not valid"
 	}
+	comps := strings.Split(s.Config[apt.ComponentsField], ",")
 	var b strings.Builder
 	for _, suite := range apt.Suites(codename, suffixes) {
 		b.WriteString("deb [trusted=yes arch=" + arch + "] " + base + s.Name + "/ " + suite + " " + strings.Join(comps, " ") + "\n")

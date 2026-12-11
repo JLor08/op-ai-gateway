@@ -909,3 +909,33 @@ func TestFindSuitesBound(t *testing.T) {
 		t.Fatalf("%d suites (%s..%s), want the first %d", len(got), got[0], got[len(got)-1], maxFoundReleases)
 	}
 }
+
+// TestRunValueValidators: the exported validators apply the descriptor's
+// rules whole, and every preset passes them.
+func TestRunValueValidators(t *testing.T) {
+	for _, p := range New().Type().Presets {
+		if !ValidSuiteSuffixes(p.Config[SuiteSuffixesField]) || !ValidComponents(p.Config[ComponentsField]) {
+			t.Errorf("preset %s refused", p.Name)
+		}
+	}
+	for v, want := range map[string]bool{"": true, "-security": true, ",-updates,-proposed-updates": true, ",updates": false, "-x\n": false, "-security ": false} {
+		if ValidSuiteSuffixes(v) != want {
+			t.Errorf("ValidSuiteSuffixes(%q) != %v", v, want)
+		}
+	}
+	for v, want := range map[string]bool{"main": true, "main,non-free/debian-installer": true, "": false, "main universe": false, "main,": false} {
+		if ValidComponents(v) != want {
+			t.Errorf("ValidComponents(%q) != %v", v, want)
+		}
+	}
+	for v, want := range map[string]bool{"noble": true, "bookworm-backports": true, "n": false, "Noble": false, `noble"`: false, "noble\nx": false} {
+		if ValidCodename(v) != want {
+			t.Errorf("ValidCodename(%q) != %v", v, want)
+		}
+	}
+	for v, want := range map[string]bool{"amd64": true, "riscv64": true, "": false, "amd64 ": false, "x86_64": false} {
+		if ValidArch(v) != want {
+			t.Errorf("ValidArch(%q) != %v", v, want)
+		}
+	}
+}

@@ -18,12 +18,12 @@ import (
 	"maps"
 	"net/http"
 	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"sync"
@@ -60,9 +60,6 @@ const (
 	toolUV     = "uv"
 	toolAptGet = "apt-get"
 )
-
-// sourceNameRe is the wire rule for source names.
-var sourceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
 // Options configure a Service.
 type Options struct {
@@ -101,9 +98,11 @@ type Options struct {
 // internalBase (http://127.0.0.1:<port>/r/<token>/; a source's paths are
 // below <internalBase><source>/). It reports progress through progress and
 // returns the run's terminal result. fetched returns a copy of what the
-// endpoint served so far (mirror.FetchRecord: each GET answered 200, in
-// request order, each once, at most 20 000 per run), for a resolver tool
-// whose fetches the runner does not see itself (apt-get).
+// endpoint served so far (mirror.FetchRecord: each GET answered 200 with
+// its whole body, in request order, each once, at most 20 000 per run), for
+// a resolver tool whose fetches the runner does not see itself (apt-get).
+// It first waits (bounded) for the endpoint's requests in flight, so after
+// the tool exits every answer it received is in.
 //
 // A progress result must already be within transfer.BoundPrefillResult's
 // bound (prefill.Runner checks it before every call and ends the run when
@@ -259,7 +258,7 @@ func (s *Service) buildConfigLocked(m transfer.MirrorServeSection) *config {
 			continue
 		}
 		a := s.adapters[spec.Type]
-		if a == nil || !sourceNameRe.MatchString(spec.Name) {
+		if a == nil || !clientcfg.ValidSourceName(spec.Name) {
 			if w := spec.Name + "/" + spec.Type; !s.warned[w] {
 				s.warned[w] = true
 				s.log.Warn("mirror: source not served: unsupported type or invalid name", "source", spec.Name, "type", spec.Type)

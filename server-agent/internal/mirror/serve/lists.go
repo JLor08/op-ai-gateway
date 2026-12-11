@@ -4,6 +4,7 @@
 package serve
 
 import (
+	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/mirror/store"
 	"op-ai-server-agent/internal/transfer"
 )
@@ -43,7 +44,7 @@ func (s *Service) applyListsLocked(lists []transfer.MirrorCacheList) {
 // served.
 func (s *Service) runList(l transfer.MirrorCacheList) transfer.MirrorCacheListResult {
 	res := transfer.MirrorCacheListResult{ID: l.ID, State: stateFailed, Code: codeConfigInvalid, Entries: []transfer.MirrorCacheEntry{}}
-	if !sourceNameRe.MatchString(l.Source) || len(l.Prefix) > maxListFieldBytes || len(l.After) > maxListFieldBytes {
+	if !clientcfg.ValidSourceName(l.Source) || len(l.Prefix) > maxListFieldBytes || len(l.After) > maxListFieldBytes {
 		return res
 	}
 	entries, next, matched := s.st.List(l.Source, l.Prefix, l.After, l.Limit)

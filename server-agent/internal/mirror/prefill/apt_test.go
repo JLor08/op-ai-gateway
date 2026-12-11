@@ -89,8 +89,15 @@ func (f *fakeApt) recorded() []aptCall {
 	return slices.Clone(f.calls)
 }
 
+// newAptRunner is a Runner with f as apt-get on a Debian-family host. Every
+// apt test goes through it, so it skips them all on Windows: apt prefill
+// runs on Debian-family hosts only, and the tree's Windows paths hold "\",
+// which apt.conf cannot quote (writeAptTree refuses them by design).
 func newAptRunner(t *testing.T, f *fakeApt, mod func(*Options)) *Runner {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("apt prefill runs on Debian-family hosts only; a Windows tree path cannot be written to apt.conf")
+	}
 	o := Options{
 		AptGet:       "/usr/bin/apt-get",
 		Run:          f.run,

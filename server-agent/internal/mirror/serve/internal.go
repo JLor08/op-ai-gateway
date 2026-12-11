@@ -43,6 +43,10 @@ const maxRecords = 20000
 // maxRecordKeyBytes bounds an X-OP-Mirror-Key taken as a record's key.
 const maxRecordKeyBytes = 1024
 
+// settleTimeout bounds how long fetched waits for the run's requests in
+// flight to finish before it reads the records.
+const settleTimeout = 10 * time.Second
+
 // hopHeaders are not relayed from a peer's answer.
 var hopHeaders = map[string]bool{
 	"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,
@@ -62,8 +66,13 @@ type internalRun struct {
 	backoff map[string]time.Time // endpoint → failed-until
 	stopped bool                 // no handler starts once set
 	active  sync.WaitGroup       // running handlers; Add only while !stopped
-	// records are the GETs answered 200, in request order, each (source,
-	// holder, key) once, at most maxRecords; seen indexes them.
+	// inflight counts the running handlers too; idle is closed while it is
+	// 0 and replaced when a handler starts, so fetched can wait for them.
+	inflight int
+	idle     chan struct{}
+	settle   time.Duration // settleTimeout; tests shorten it
+	// records are the GETs answered 200 in full, in request order, each
+	// (source, holder, key) once, at most maxRecords; seen indexes them.
 	records []mirror.FetchRecord
 	seen    map[mirror.FetchRecord]bool
 }
@@ -84,7 +93,10 @@ func (s *Service) startInternal(runID string, sources []transfer.MirrorRouteSour
 		sources: map[string]transfer.MirrorRouteSource{},
 		backoff: map[string]time.Time{},
 		seen:    map[mirror.FetchRecord]bool{},
+		idle:    make(chan struct{}),
+		settle:  settleTimeout,
 	}
+	close(run.idle)
 	for _, rs := range sources {
 		if _, dup := run.sources[rs.Name]; !dup {
 			run.sources[rs.Name] = rs
@@ -123,16 +135,38 @@ func (run *internalRun) stop(srv *http.Server, ln net.Listener) {
 	run.active.Wait()
 }
 
-func (run *internalRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// enter counts a handler in (false once the run stopped); leave counts it
+// out.
+func (run *internalRun) enter() bool {
 	run.mu.Lock()
+	defer run.mu.Unlock()
 	if run.stopped {
-		run.mu.Unlock()
+		return false
+	}
+	run.active.Add(1)
+	run.inflight++
+	if run.inflight == 1 {
+		run.idle = make(chan struct{})
+	}
+	return true
+}
+
+func (run *internalRun) leave() {
+	run.mu.Lock()
+	run.inflight--
+	if run.inflight == 0 {
+		close(run.idle)
+	}
+	run.mu.Unlock()
+	run.active.Done()
+}
+
+func (run *internalRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !run.enter() {
 		http.Error(w, "run ended", http.StatusServiceUnavailable)
 		return
 	}
-	run.active.Add(1)
-	run.mu.Unlock()
-	defer run.active.Done()
+	defer run.leave()
 	rest, ok := strings.CutPrefix(r.URL.EscapedPath(), "/r/")
 	tok, rest, ok2 := strings.Cut(rest, "/")
 	if !ok || !ok2 || subtle.ConstantTimeCompare([]byte(tok), []byte(run.token)) != 1 {
@@ -164,8 +198,7 @@ func (run *internalRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveLocal answers r from this server's adapter handler of source name
-// (with origin prefill) and records a GET it answered 200 without aborting
-// the answer.
+// (with origin prefill) and records a GET it answered 200 in full.
 func (run *internalRun) serveLocal(w http.ResponseWriter, r *http.Request, name, tail string, sv *served) {
 	// The client-visible base of the source is this endpoint's, whatever
 	// the caller sent: links in the answer (a tree page's next page) point
@@ -175,20 +208,31 @@ func (run *internalRun) serveLocal(w http.ResponseWriter, r *http.Request, name,
 	sw := &statusWriter{ResponseWriter: w}
 	// A handler that aborts the answer panics past the record.
 	http.StripPrefix("/r/"+run.token+"/"+name, sv.prefill).ServeHTTP(sw, r)
-	run.record(r, sw.status, name, "", w.Header().Get(mirror.HeaderKey), tail)
+	run.record(r, fetchAnswer{status: sw.status, complete: sw.complete(r), key: w.Header().Get(mirror.HeaderKey)}, name, tail)
 }
 
-// record notes a GET answered 200 from holder: the key the answer named
-// when it is usable, else the decoded path below the source (recordKey).
-func (run *internalRun) record(r *http.Request, status int, source, holder, headerKey, tail string) {
-	if r.Method != http.MethodGet || status != http.StatusOK {
+// fetchAnswer is what record needs of an answer: its status, whether its
+// whole body was written to the client without error, its holder and its
+// X-OP-Mirror-Key.
+type fetchAnswer struct {
+	status      int
+	complete    bool
+	holder, key string
+}
+
+// record notes a GET answered 200 in full: the source, the holder and the
+// key the answer named when it is usable, else the decoded path below the
+// source (recordKey). It runs before the handler returns, so once no
+// handler is in flight (fetched waits for that) every record is in.
+func (run *internalRun) record(r *http.Request, a fetchAnswer, source, tail string) {
+	if r.Method != http.MethodGet || a.status != http.StatusOK || !a.complete {
 		return
 	}
-	key := recordKey(headerKey, tail)
+	key := recordKey(a.key, tail)
 	if key == "" {
 		return
 	}
-	rec := mirror.FetchRecord{Source: source, Holder: holder, Key: key}
+	rec := mirror.FetchRecord{Source: source, Holder: a.holder, Key: key}
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	if run.seen[rec] || len(run.records) >= maxRecords {
@@ -199,8 +243,21 @@ func (run *internalRun) record(r *http.Request, status int, source, holder, head
 }
 
 // fetched returns a copy of the run's records (the PrefillRunner's
-// fetched function).
+// fetched function) once no handler of the run is in flight: a client may
+// hold an answer's last byte (and exit) before its handler has recorded it.
+// A handler still running after the run's settle time (one whose client
+// left and that has not noticed yet) is not waited for.
 func (run *internalRun) fetched() []mirror.FetchRecord {
+	run.mu.Lock()
+	idle := run.idle
+	run.mu.Unlock()
+	t := time.NewTimer(run.settle)
+	select {
+	case <-idle:
+	case <-t.C:
+		run.s.log.Debug("mirror: prefill records read while a request is still answered", "run", run.runID)
+	}
+	t.Stop()
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	return slices.Clone(run.records)
@@ -232,10 +289,13 @@ func usableKey(k string) bool {
 	return !slices.Contains(strings.Split(k, "/"), "..")
 }
 
-// statusWriter notes the status of the answer written through it.
+// statusWriter notes the status of the answer written through it, the body
+// bytes written and whether a write or flush failed (the client left).
 type statusWriter struct {
 	http.ResponseWriter
-	status int // the final status; 0 until written
+	status  int // the final status; 0 until written
+	written int64
+	failed  bool
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -249,7 +309,9 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	w.note(int64(n), err)
+	return n, err
 }
 
 // ReadFrom keeps the underlying writer's ReadFrom (sendfile) in use.
@@ -257,7 +319,41 @@ func (w *statusWriter) ReadFrom(src io.Reader) (int64, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	return io.Copy(w.ResponseWriter, src)
+	n, err := io.Copy(w.ResponseWriter, src)
+	w.note(n, err)
+	return n, err
+}
+
+// FlushError flushes the underlying writer; http.ResponseController asks
+// it before it unwraps, so a failed flush is noted too.
+func (w *statusWriter) FlushError() error {
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	w.note(0, err)
+	return err
+}
+
+// Flush is FlushError for callers that use http.Flusher.
+func (w *statusWriter) Flush() { _ = w.FlushError() }
+
+func (w *statusWriter) note(n int64, err error) {
+	w.written += n
+	w.failed = w.failed || err != nil
+}
+
+// complete reports whether the whole body of r's answer went out without a
+// write or flush error: as many bytes as a Content-Length the handler
+// declared; without one (chunked, ended only once the handler returns) the
+// client must also still be there.
+func (w *statusWriter) complete(r *http.Request) bool {
+	if w.failed {
+		return false
+	}
+	cl := w.Header().Get("Content-Length")
+	if cl == "" {
+		return r.Context().Err() == nil
+	}
+	n, err := strconv.ParseInt(cl, 10, 64)
+	return err == nil && n == w.written
 }
 
 // Unwrap lets http.ResponseController reach the connection (Flush).
@@ -275,8 +371,7 @@ func peerRequestHeaders(r *http.Request) http.Header {
 }
 
 // proxy answers r for source name (tail below it, escaped) from the first
-// endpoint that answers usefully, recording a GET relayed 200 whose body did
-// not break off. It
+// endpoint that answers usefully, recording a GET relayed 200 in full. It
 // fails over on a connection error, a timeout, a 5xx or a miss offline --
 // always before any byte reached the client -- and tries endpoints that
 // failed in the last peerBackoff after the others.
@@ -309,8 +404,8 @@ func (run *internalRun) proxy(w http.ResponseWriter, r *http.Request, name, tail
 			continue
 		}
 		// relay panics on a body that breaks off, past the record.
-		relay(w, resp, ep.ServerID)
-		run.record(r, resp.StatusCode, name, ep.ServerID, resp.Header.Get(mirror.HeaderKey), tail)
+		complete := relay(w, resp, ep.ServerID)
+		run.record(r, fetchAnswer{status: resp.StatusCode, complete: complete, holder: ep.ServerID, key: resp.Header.Get(mirror.HeaderKey)}, name, tail)
 		return
 	}
 	w.Header().Set(mirror.HeaderHolder, "")
@@ -349,9 +444,10 @@ func endpointKey(ep transfer.MirrorEndpoint) string {
 }
 
 // relay copies a peer's answer to the client, naming the peer in
-// X-OP-Mirror-Holder. A body that breaks off aborts the client connection,
-// so a truncated answer never looks complete.
-func relay(w http.ResponseWriter, resp *http.Response, holder string) {
+// X-OP-Mirror-Holder, and reports whether the whole body reached the
+// client. A body that breaks off aborts the client connection, so a
+// truncated answer never looks complete.
+func relay(w http.ResponseWriter, resp *http.Response, holder string) (complete bool) {
 	defer resp.Body.Close()
 	for k, v := range resp.Header {
 		if !hopHeaders[k] {
@@ -360,21 +456,33 @@ func relay(w http.ResponseWriter, resp *http.Response, holder string) {
 	}
 	w.Header().Set(mirror.HeaderHolder, holder)
 	w.WriteHeader(resp.StatusCode)
+	return copyFlushing(w, resp.Body)
+}
+
+// copyFlushing copies body to w, flushing after every chunk, and reports
+// whether all of it reached the client: false when a write or flush failed
+// (the client left). A body that breaks off panics with
+// http.ErrAbortHandler.
+func copyFlushing(w http.ResponseWriter, body io.Reader) bool {
 	rc := http.NewResponseController(w)
 	buf := make([]byte, 32<<10)
 	for {
-		n, err := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				return // the client left
-			}
-			_ = rc.Flush()
+		n, err := body.Read(buf)
+		if n > 0 && !writeFlushed(w, rc, buf[:n]) {
+			return false
 		}
 		if errors.Is(err, io.EOF) {
-			return
+			return true
 		}
 		if err != nil {
 			panic(http.ErrAbortHandler)
 		}
 	}
+}
+
+func writeFlushed(w http.ResponseWriter, rc *http.ResponseController, b []byte) bool {
+	if _, err := w.Write(b); err != nil {
+		return false
+	}
+	return rc.Flush() == nil
 }

@@ -25,6 +25,7 @@ import (
 	"op-ai-server-agent/internal/mirror"
 	"op-ai-server-agent/internal/sample"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -98,6 +99,38 @@ func (adapter) BaseURLField() string { return BaseURLField }
 // inner hyphens (-proposed-updates).
 const suffixEntry = "-[a-z][a-z0-9-]{0,30}"
 
+// The descriptor's patterns (the gateway matches them whole) and
+// architectures. Prefill checks a run's values against the same rules
+// (ValidSuiteSuffixes, ValidComponents, ValidCodename, ValidArch).
+const (
+	suiteSuffixesPattern = "(" + suffixEntry + ")?(,(" + suffixEntry + ")?){0,15}"
+	componentsPattern    = "[a-z0-9][a-z0-9/-]{0,63}(,[a-z0-9][a-z0-9/-]{0,63}){0,15}"
+	codenamePattern      = "[a-z][a-z0-9-]{1,31}"
+	// DefaultArch is the target architecture when the target names none.
+	DefaultArch = "amd64"
+)
+
+var (
+	arches          = []string{"amd64", "arm64", "armhf", "i386", "ppc64el", "riscv64", "s390x"}
+	suiteSuffixesRe = wholeRe(suiteSuffixesPattern)
+	componentsRe    = wholeRe(componentsPattern)
+	codenameRe      = wholeRe(codenamePattern)
+)
+
+func wholeRe(pattern string) *regexp.Regexp { return regexp.MustCompile("^(?:" + pattern + ")$") }
+
+// ValidSuiteSuffixes reports whether v is a valid suite_suffixes value.
+func ValidSuiteSuffixes(v string) bool { return suiteSuffixesRe.MatchString(v) }
+
+// ValidComponents reports whether v is a valid components value.
+func ValidComponents(v string) bool { return componentsRe.MatchString(v) }
+
+// ValidCodename reports whether v is a valid target codename.
+func ValidCodename(v string) bool { return codenameRe.MatchString(v) }
+
+// ValidArch reports whether v is one of the type's target architectures.
+func ValidArch(v string) bool { return slices.Contains(arches, v) }
+
 func (adapter) Type() sample.MirrorType {
 	ubuntu := "main,restricted,universe,multiverse"
 	debian := "main,contrib,non-free,non-free-firmware"
@@ -105,12 +138,12 @@ func (adapter) Type() sample.MirrorType {
 		Type: "apt", AdapterVersion: 1, Tool: "apt-get",
 		ConfigFields: []sample.MirrorField{
 			{Name: BaseURLField, Kind: "url", Required: true},
-			{Name: SuiteSuffixesField, Kind: "pattern", Pattern: "(" + suffixEntry + ")?(,(" + suffixEntry + ")?){0,15}"},
-			{Name: ComponentsField, Kind: "pattern", Required: true, Pattern: "[a-z0-9][a-z0-9/-]{0,63}(,[a-z0-9][a-z0-9/-]{0,63}){0,15}"},
+			{Name: SuiteSuffixesField, Kind: "pattern", Pattern: suiteSuffixesPattern},
+			{Name: ComponentsField, Kind: "pattern", Required: true, Pattern: componentsPattern},
 		},
 		TargetFields: []sample.MirrorField{
-			{Name: TargetCodename, Kind: "pattern", Required: true, Pattern: "[a-z][a-z0-9-]{1,31}"},
-			{Name: TargetArch, Kind: "enum", Enum: []string{"amd64", "arm64", "armhf", "i386", "ppc64el", "riscv64", "s390x"}, Default: "amd64"},
+			{Name: TargetCodename, Kind: "pattern", Required: true, Pattern: codenamePattern},
+			{Name: TargetArch, Kind: "enum", Enum: slices.Clone(arches), Default: DefaultArch},
 		},
 		Presets: []sample.MirrorPreset{
 			preset("ubuntu", "https://archive.ubuntu.com/ubuntu/", ",-updates,-backports", ubuntu),

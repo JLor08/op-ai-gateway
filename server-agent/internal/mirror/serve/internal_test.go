@@ -410,6 +410,13 @@ type keyAdapter struct{ answers map[string]keyAnswer }
 type keyAnswer struct {
 	status int
 	key    string
+	// declare sets a Content-Length ("body" is 4 bytes); stream writes
+	// 64 KiB chunks until a write fails; wrote is closed after the body is
+	// out and hold, when set, keeps the handler from returning until closed.
+	declare int
+	stream  bool
+	wrote   chan struct{}
+	hold    chan struct{}
 }
 
 func (keyAdapter) Type() sample.MirrorType {
@@ -426,9 +433,54 @@ func (a keyAdapter) Handler(mirror.Env) http.Handler {
 		if ans.key != "" {
 			w.Header().Set(mirror.HeaderKey, ans.key)
 		}
+		if ans.declare != 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(ans.declare))
+		}
 		w.WriteHeader(ans.status)
+		if ans.stream {
+			streamUntilFailure(w)
+			return
+		}
 		_, _ = w.Write([]byte("body"))
+		_ = http.NewResponseController(w).Flush()
+		if ans.wrote != nil {
+			close(ans.wrote)
+		}
+		if ans.hold != nil {
+			<-ans.hold
+		}
 	})
+}
+
+// streamUntilFailure writes 64 KiB chunks (at most 1 GiB) until a write
+// fails.
+func streamUntilFailure(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	chunk := make([]byte, 64<<10)
+	for range 1 << 14 {
+		if _, err := w.Write(chunk); err != nil {
+			return
+		}
+		if rc.Flush() != nil {
+			return
+		}
+	}
+}
+
+// readSomeAndLeave GETs u, reads one chunk of the body and closes the
+// connection.
+func readSomeAndLeave(t *testing.T, u string) {
+	t.Helper()
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr}).Get(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(resp.Body, make([]byte, 1024)); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
 }
 
 func keySection() *transfer.MirrorServeSection {
@@ -562,5 +614,100 @@ func TestInternalRecordsBounded(t *testing.T) {
 	got := ir.fetched()
 	if len(got) != 20000 || got[19999].Key != "pool/19999.deb" {
 		t.Fatalf("%d records, last %+v", len(got), got[len(got)-1])
+	}
+}
+
+// TestInternalFetchedWaitsForHandlers: a client can hold an answer's last
+// byte before its handler records it; fetched waits for the run's handlers
+// in flight, so the record is in. A handler that outlives the settle time is
+// not waited for.
+func TestInternalFetchedWaitsForHandlers(t *testing.T) {
+	wrote, hold := make(chan struct{}), make(chan struct{})
+	wrote2, hold2 := make(chan struct{}), make(chan struct{})
+	e := newSvc(t, func(o *Options) {
+		o.Adapters = []mirror.Adapter{keyAdapter{answers: map[string]keyAnswer{
+			"pool/held.deb":  {status: 200, declare: 4, wrote: wrote, hold: hold},
+			"pool/stuck.deb": {status: 200, declare: 4, wrote: wrote2, hold: hold2},
+		}}}
+	})
+	e.s.Apply(docOf(keySection()))
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "apt", Type: "apt"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	// Deferred after stop, so they run first: stop waits for the handlers.
+	releaseHold := sync.OnceFunc(func() { close(hold) })
+	defer releaseHold()
+	releaseHold2 := sync.OnceFunc(func() { close(hold2) })
+	defer releaseHold2()
+	got := make(chan []byte, 1)
+	go func() { a := do(t, http.MethodGet, ir.base+"apt/pool/held.deb", "", nil); got <- a.body }()
+	// The client has the whole body while the handler still runs.
+	if b := <-got; string(b) != "body" {
+		t.Fatalf("body %q", b)
+	}
+	<-wrote
+	records := make(chan []mirror.FetchRecord, 1)
+	go func() { records <- ir.fetched() }()
+	select {
+	case r := <-records:
+		t.Fatalf("fetched returned %+v while a handler was in flight", r)
+	case <-time.After(200 * time.Millisecond):
+	}
+	releaseHold()
+	want := []mirror.FetchRecord{{Source: "apt", Key: "pool/held.deb"}}
+	if r := <-records; !slices.Equal(r, want) {
+		t.Fatalf("records %+v, want %+v", r, want)
+	}
+
+	// A handler that does not finish within the settle time.
+	ir.mu.Lock()
+	ir.settle = 100 * time.Millisecond
+	ir.mu.Unlock()
+	go func() { do(t, http.MethodGet, ir.base+"apt/pool/stuck.deb", "", nil) }()
+	<-wrote2
+	start := time.Now()
+	if r := ir.fetched(); !slices.Equal(r, want) || time.Since(start) > 5*time.Second {
+		t.Fatalf("records %+v after %v", r, time.Since(start))
+	}
+	releaseHold2()
+}
+
+// TestInternalRecordsOnlyFullBodies: an answer whose body did not reach the
+// client in full is not recorded: fewer bytes than its Content-Length, a
+// local client that left mid-body, a relayed one that did.
+func TestInternalRecordsOnlyFullBodies(t *testing.T) {
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		streamUntilFailure(w)
+	}))
+	defer peer.Close()
+	e := newSvc(t, func(o *Options) {
+		o.PeerTLS = peerTLS(peer)
+		o.Adapters = []mirror.Adapter{keyAdapter{answers: map[string]keyAnswer{
+			"pool/short.deb": {status: 200, declare: 10},
+			"pool/big.deb":   {status: 200, stream: true},
+			"pool/a.deb":     {status: 200, declare: 4},
+		}}}
+	})
+	e.s.Apply(docOf(keySection()))
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{
+		{Name: "apt", Type: "apt"},
+		{Name: "remote", Type: "apt", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "s2", true)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if resp, err := http.Get(ir.base + "apt/pool/short.deb"); err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	readSomeAndLeave(t, ir.base+"apt/pool/big.deb")
+	readSomeAndLeave(t, ir.base+"remote/pool/big.deb")
+	do(t, http.MethodGet, ir.base+"apt/pool/a.deb", "", nil)
+	want := []mirror.FetchRecord{{Source: "apt", Key: "pool/a.deb"}}
+	if got := ir.fetched(); !slices.Equal(got, want) {
+		t.Fatalf("records %+v, want %+v", got, want)
 	}
 }
