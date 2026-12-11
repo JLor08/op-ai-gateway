@@ -30,14 +30,15 @@ const AuthHostField = "auth_host"
 var errAuthDenied = errors.New("oci: token realm refused the pull token")
 
 const (
-	maxTokenBody  = 64 << 10
-	maxTokenLen   = 8192
-	maxTokenTTL   = 3600
-	minTokenTTL   = 60
-	tokenSkew     = 10 * time.Second
-	maxCacheItems = 1024
-	maxWarned     = 256
-	tokenBaseKey  = "base_url"
+	maxTokenBody      = 64 << 10
+	maxTokenLen       = 8192
+	maxTokenTTL       = 3600
+	minTokenTTL       = 60
+	tokenSkew         = 10 * time.Second
+	maxCacheItems     = 1024
+	maxWarned         = 256
+	tokenFetchTimeout = 60 * time.Second
+	tokenBaseKey      = "base_url"
 )
 
 // challenge is a parsed Bearer challenge; scope is deliberately dropped (the
@@ -239,26 +240,32 @@ func (a *auth) warnRefused(source string, realm *url.URL) {
 func (a *auth) fetchToken(ctx context.Context, env mirror.Env, repo string, ch challenge) (string, error) {
 	k := tokenKey{env.Source.Name, repo}
 	a.mu.Lock()
-	if fl, ok := a.flights[k]; ok {
-		a.mu.Unlock()
-		select {
-		case <-fl.done:
-			return fl.tok, fl.err
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
+	fl, ok := a.flights[k]
+	if !ok {
+		fl = &tokenFlight{done: make(chan struct{})}
+		a.flights[k] = fl
+		// The shared fetch outlives any one caller's cancellation (every
+		// caller, the first included, waits on its own context below) and
+		// is bounded by a timeout.
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tokenFetchTimeout)
+		go func() {
+			defer cancel()
+			defer func() {
+				a.mu.Lock()
+				delete(a.flights, k)
+				a.mu.Unlock()
+				close(fl.done)
+			}()
+			fl.tok, fl.err = a.requestToken(fctx, env, repo, ch)
+		}()
 	}
-	fl := &tokenFlight{done: make(chan struct{})}
-	a.flights[k] = fl
 	a.mu.Unlock()
-	// The fetch runs under the leader's context; a waiter whose leader was
-	// cancelled gets that error and retries on its next request.
-	fl.tok, fl.err = a.requestToken(ctx, env, repo, ch)
-	a.mu.Lock()
-	delete(a.flights, k)
-	a.mu.Unlock()
-	close(fl.done)
-	return fl.tok, fl.err
+	select {
+	case <-fl.done:
+		return fl.tok, fl.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 // requestToken is the single fetch behind fetchToken.

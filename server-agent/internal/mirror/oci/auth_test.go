@@ -384,3 +384,32 @@ func TestWarnedSetBounded(t *testing.T) {
 		t.Fatalf("warnedOn = %d", len(r.a.warnedOn))
 	}
 }
+
+func TestTokenSingleFlightLeaderCancelled(t *testing.T) {
+	release := make(chan struct{})
+	r := newRig(t, false, func(*http.Request) (int, string) { <-release; return 200, `{"token":"t"}` })
+	lctx, cancel := context.WithCancel(context.Background())
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := r.a.refresh(lctx, r.env, "a", dockerChallenge)
+		leaderErr <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	waiter := make(chan string, 1)
+	go func() {
+		tok, _ := r.a.refresh(context.Background(), r.env, "a", dockerChallenge)
+		waiter <- tok
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader err = %v", err)
+	}
+	close(release)
+	if tok := <-waiter; tok != "t" {
+		t.Fatalf("waiter token = %q", tok)
+	}
+	if n := r.ft.count(); n != 1 {
+		t.Fatalf("requests = %d", n)
+	}
+}
