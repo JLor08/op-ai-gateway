@@ -1513,9 +1513,37 @@ func TestPutArtifact(t *testing.T) {
 	if _, ok := e.st.Lookup("pypi", "k/bad"); ok {
 		t.Fatal("a mismatching put stored an entry")
 	}
+	for _, bad := range []string{"", "abc", strings.Repeat("z", 64)} {
+		if _, err := env.PutArtifact("k/nohash", body, bad, nil); !errors.Is(err, ErrIntegrityUnknown) {
+			t.Fatalf("hash %q: err = %v, want ErrIntegrityUnknown", bad, err)
+		}
+	}
+	if _, ok := e.st.Lookup("pypi", "k/nohash"); ok {
+		t.Fatal("an unverifiable put stored an entry")
+	}
+	up, err := env.PutArtifact("k/upper", body, strings.ToUpper(sum(body)), nil)
+	if err != nil || up.SHA256 != sum(body) {
+		t.Fatalf("upper-case hash: %+v, %v", up, err)
+	}
 	other := []byte("other bytes")
 	again, err := env.PutArtifact("k/manifest", other, sum(other), nil)
 	if err != nil || again.SHA256 != sum(body) {
 		t.Fatalf("second put = %+v, %v; want the first entry", again, err)
+	}
+}
+
+func TestPeerCache401CarriesNoChallenge(t *testing.T) {
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	c := NewPeerCache(st, func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		return respond(nil, 401, "", "WWW-Authenticate", `Bearer realm="x"`), nil
+	}, false)
+	_, err = c.Artifact(context.Background(), testSource(), "k", "https://hub.example/x", sum([]byte("a")), store.OriginOnDemand)
+	var se *StatusError
+	if !errors.As(err, &se) || se.Status != 401 || se.Challenge != "" {
+		t.Fatalf("err = %v (%+v), want a 401 StatusError without Challenge", err, se)
 	}
 }

@@ -127,7 +127,8 @@ func (e Env) MetaFresh(ctx context.Context, key, upstreamURL string, h http.Head
 
 // PutArtifact stores body as the KindArtifact entry of key with the env's
 // origin, after checking its SHA-256 against sha256Hex (a mismatch is
-// store.ErrIntegrity and nothing is stored). A key already stored returns
+// store.ErrIntegrity and nothing is stored; an empty or malformed hash is
+// ErrIntegrityUnknown, and upper-case hex is accepted). A key already stored returns
 // that entry unchanged: the first commit of an artifact wins.
 func (e Env) PutArtifact(key string, body []byte, sha256Hex string, meta map[string]string) (store.Entry, error) {
 	return e.Cache.putArtifact(e.Source.Name, key, body, sha256Hex, meta, e.Origin)

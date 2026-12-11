@@ -497,3 +497,40 @@ func TestStatusErrorChallenge(t *testing.T) {
 		t.Fatalf("long Challenge has %d bytes, want 1024", len(got))
 	}
 }
+
+func TestUpstreamHeadersOnRedirectBackToBase(t *testing.T) {
+	hop := 0
+	ft := &fakeTransport{h: func(r *http.Request) (*http.Response, error) {
+		hop++
+		switch hop {
+		case 1:
+			return redirectTo(r, "https://files.example/mid"), nil
+		case 2:
+			return redirectTo(r, "https://hub.example/back"), nil
+		}
+		return respond(r, 200, "ok"), nil
+	}}
+	f := newTestFetcher(ft, true, nil)
+	src := testSource()
+	n := 0
+	src.UpstreamHeaders = func(h http.Header) {
+		n++
+		h.Set("X-Hop", strings.Repeat("b", n))
+		h.Set("Authorization", "Bearer t")
+	}
+	resp, err := f.Get(context.Background(), src, "https://hub.example/start", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	reqs := ft.requests()
+	if len(reqs) != 3 || n != 2 {
+		t.Fatalf("requests = %d, hook calls = %d; want 3 and 2", len(reqs), n)
+	}
+	if reqs[1].Header.Get("Authorization") != "" {
+		t.Fatal("the foreign hop carried Authorization")
+	}
+	if reqs[2].Header.Get("Authorization") != "Bearer t" || reqs[2].Header.Get("X-Hop") != "bb" {
+		t.Fatalf("back-to-base hop headers = %v", reqs[2].Header)
+	}
+}

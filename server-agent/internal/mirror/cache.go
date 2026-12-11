@@ -192,6 +192,12 @@ func (c *Cache) Get(ctx context.Context, src Source, rawURL string, h http.Heade
 
 // putArtifact stores body as a KindArtifact entry after the SHA-256 check.
 func (c *Cache) putArtifact(source, key string, body []byte, sha256Hex string, meta map[string]string, origin store.Origin) (store.Entry, error) {
+	// An empty or malformed hash would skip the store's check: refuse it
+	// before anything is written. The comparison is case-insensitive.
+	if raw, err := hex.DecodeString(sha256Hex); err != nil || len(raw) != sha256.Size {
+		return store.Entry{}, ErrIntegrityUnknown
+	}
+	sha256Hex = strings.ToLower(sha256Hex)
 	w, err := c.st.Begin(source, key, store.KindArtifact)
 	if err != nil {
 		return store.Entry{}, err
