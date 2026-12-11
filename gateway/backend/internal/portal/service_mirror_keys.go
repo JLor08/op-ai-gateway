@@ -122,18 +122,18 @@ const (
 // the agent's order; a target without a binary, or whose binary is not an
 // absolute path (a leading dash would read as a sudo option), is skipped.
 // The binary is single-quoted against every shell metacharacter
-// (shellQuote). The flags come from the profile (mirrorPrimarySources,
-// mirrorSetupSources, the oci ports by mirrorOCIPorts, which needs an agent
-// declaring mirror_oci_ports: ociPorts) and what the target's binary
-// supports (mirrorSetupProfile.args); a target that cannot express the
-// profile, a client that never reported, or a port outside the forwarder's
-// range yields none.
-func mirrorSetupCommands(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, client *MirrorClientCaps, containers, ociPorts bool) []MirrorSetupCommandDTO {
+// (shellQuote). The flags come from the profile (in, newMirrorSetupInput;
+// the oci ports by mirrorOCIPorts, which needs an agent declaring
+// mirror_oci_ports: ociPorts) and what the target's binary supports
+// (mirrorSetupProfile.args); a target that cannot express the profile, a
+// client that never reported, or a port outside the forwarder's range
+// yields none.
+func mirrorSetupCommands(in mirrorSetupInput, client *MirrorClientCaps, containers, ociPorts bool) []MirrorSetupCommandDTO {
 	out := []MirrorSetupCommandDTO{}
 	if client == nil || client.Port < minMirrorClientPort || client.Port > maxMirrorClientPort {
 		return out
 	}
-	p := newMirrorSetupProfile(prof, sources, client, containers, ociPorts)
+	p := newMirrorSetupProfile(in, client, containers, ociPorts)
 	seen := map[string]bool{}
 	for _, set := range client.Setup {
 		native := set.Target == routing.StorageInstallTargetNative
@@ -164,22 +164,40 @@ type mirrorSetupProfile struct {
 	containers bool
 }
 
+// mirrorSetupInput is what the setup commands and the oci routes read of a
+// profile, collected once per server (newMirrorSetupInput).
+type mirrorSetupInput struct {
+	pypi   string
+	extras []string
+	hf     string
+	apt    []mirrorSetupApt
+	oci    []mirrorSetupOCI
+}
+
+// newMirrorSetupInput collects prof's pypi and huggingface sources
+// (mirrorPrimarySources) and its apt and oci sources (mirrorSetupSources)
+// from the decoded configs the client document is built from.
+func newMirrorSetupInput(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, configs map[string]map[string]string) mirrorSetupInput {
+	in := mirrorSetupInput{}
+	in.pypi, in.extras, in.hf = mirrorPrimarySources(prof, sources)
+	in.apt, in.oci = mirrorSetupSources(prof, sources, configs)
+	return in
+}
+
 // newMirrorSetupProfile collects what the setup commands of client express
-// of prof: at most maxMirrorSetupListSources apt sources and oci ports
+// of in: at most maxMirrorSetupListSources apt sources and oci ports
 // (mirror-setup refuses more), and the first oci source with a usable port
 // that is Docker Hub's (the agent's choice for --docker).
-func newMirrorSetupProfile(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, client *MirrorClientCaps, containers, ociPorts bool) mirrorSetupProfile {
-	p := mirrorSetupProfile{port: client.Port, containers: containers}
-	p.pypi, p.extras, p.hf = mirrorPrimarySources(prof, sources)
-	apt, oci := mirrorSetupSources(prof, sources)
-	p.apt = apt[:min(len(apt), maxMirrorSetupListSources)]
-	for i, port := range mirrorOCIPorts(oci, client, ociPorts) {
+func newMirrorSetupProfile(in mirrorSetupInput, client *MirrorClientCaps, containers, ociPorts bool) mirrorSetupProfile {
+	p := mirrorSetupProfile{port: client.Port, containers: containers, pypi: in.pypi, extras: in.extras, hf: in.hf}
+	p.apt = in.apt[:min(len(in.apt), maxMirrorSetupListSources)]
+	for i, port := range mirrorOCIPorts(in.oci, client, ociPorts) {
 		if port == 0 || len(p.oci) == maxMirrorSetupListSources {
 			continue
 		}
-		p.oci = append(p.oci, mirrorSetupOCIPort{name: oci[i].name, port: port})
-		if oci[i].dockerHub && p.docker == "" {
-			p.docker = oci[i].name
+		p.oci = append(p.oci, mirrorSetupOCIPort{name: in.oci[i].name, port: port})
+		if in.oci[i].dockerHub && p.docker == "" {
+			p.docker = in.oci[i].name
 		}
 	}
 	return p
@@ -265,6 +283,9 @@ func (p mirrorSetupProfile) ociArgs(flags []string) (oci, docker string) {
 	for _, o := range p.oci {
 		pairs = append(pairs, o.name+"="+strconv.Itoa(o.port))
 	}
+	// Source names ([a-z0-9-]), digits, '=' and ',' are all shell-safe, so
+	// shellQuote never changes this value today; it stays as a defense
+	// should the name rule ever widen.
 	oci = " --oci " + shellQuote(strings.Join(pairs, ","))
 	if p.docker != "" && slices.Contains(flags, mirrorSetupFlagDocker) {
 		docker = " --docker " + p.docker
@@ -295,29 +316,34 @@ type mirrorSetupOCIPort struct {
 	port int
 }
 
-// mirrorSetupSources are prof's apt sources with a base URL mirror-setup
-// accepts (non-empty, no comma: --apt splits on it) and its oci sources with
-// a port offset, each in profile order. A source whose stored config cannot
-// be read is left out (the document routes it without config).
-func mirrorSetupSources(prof routing.MirrorProfile, sources map[string]routing.MirrorSource) (apt []mirrorSetupApt, oci []mirrorSetupOCI) {
+// mirrorSetupSources are prof's apt and oci sources as the client document
+// routes them to the agent (newMirrorClientRoute with the same decoded
+// configs, by source id; a source whose stored config cannot be read is
+// missing from configs, like in the document), each in profile order:
+//   - an apt source with the base_url its route carries, when mirror-setup
+//     accepts it (non-empty, no comma: --apt splits on it). An apt source
+//     with an unreadable config routes without base_url; the agent then
+//     wants an empty URL, which no command can express, so it is left out;
+//   - an oci source whose route carries a port offset, Docker Hub's when its
+//     route carries library_prefix "true" (an unreadable config carries
+//     none, so it is kept as a non-Docker Hub source, with registry "").
+func mirrorSetupSources(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, configs map[string]map[string]string) (apt []mirrorSetupApt, oci []mirrorSetupOCI) {
 	for _, ps := range prof.Sources {
 		src, ok := sources[ps.SourceID]
 		if !ok || (src.Type != mirrorAptType && src.Type != mirrorOCIType) {
 			continue
 		}
-		cfg, err := decodeMirrorSourceConfig(src)
-		if err != nil {
-			continue
-		}
+		cfg := configs[src.ID]
+		route := newMirrorClientRoute(src, ps, cfg, true)
 		switch {
 		case src.Type == mirrorAptType:
-			if u := cfg[mirrorBaseURLField]; u != "" && !strings.Contains(u, ",") {
+			if u := route.Config[mirrorBaseURLField]; u != "" && !strings.Contains(u, ",") {
 				apt = append(apt, mirrorSetupApt{name: src.Name, url: u})
 			}
-		case ps.PortOffset >= 0:
+		case route.PortOffset != nil:
 			oci = append(oci, mirrorSetupOCI{
-				name: src.Name, offset: ps.PortOffset, registry: mirrorURLHost(cfg[mirrorBaseURLField]),
-				dockerHub: cfg[mirrorOCILibraryPrefixField] == "true",
+				name: src.Name, offset: *route.PortOffset, registry: mirrorURLHost(cfg[mirrorBaseURLField]),
+				dockerHub: route.Config[mirrorOCILibraryPrefixField] == "true",
 			})
 		}
 	}
@@ -360,11 +386,11 @@ func mirrorOCIPorts(oci []mirrorSetupOCI, client *MirrorClientCaps, ociPorts boo
 	return out
 }
 
-// mirrorOCIRoutes are prof's oci sources with a port offset, in profile
-// order, with their port on client's server (mirrorOCIPorts, 0 when
+// mirrorOCIRoutes are the oci sources with a port offset (in.oci, profile
+// order), with their port on client's server (mirrorOCIPorts, 0 when
 // unusable), registry and Docker Hub flag; empty without.
-func mirrorOCIRoutes(prof routing.MirrorProfile, sources map[string]routing.MirrorSource, client *MirrorClientCaps, ociPorts bool) []MirrorOCIRouteDTO {
-	_, oci := mirrorSetupSources(prof, sources)
+func mirrorOCIRoutes(in mirrorSetupInput, client *MirrorClientCaps, ociPorts bool) []MirrorOCIRouteDTO {
+	oci := in.oci
 	ports := mirrorOCIPorts(oci, client, ociPorts)
 	out := make([]MirrorOCIRouteDTO, 0, len(oci))
 	for i, o := range oci {

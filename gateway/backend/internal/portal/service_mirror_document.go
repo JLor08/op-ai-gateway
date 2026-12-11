@@ -687,10 +687,7 @@ func (s *Service) mirrorClientRoutes(ctx context.Context, srv routing.AIServer, 
 		if !ok {
 			continue
 		}
-		route := AgentMirrorRouteSourceDTO{Name: src.Name, Type: src.Type, Primary: ps.Primary, Endpoints: []AgentMirrorEndpointDTO{}}
-		if ociPorts {
-			addMirrorClientExtras(&route, ps, in.configs[src.ID])
-		}
+		route := newMirrorClientRoute(src, ps, in.configs[src.ID], ociPorts)
 		for _, sv := range serving[src.ID] {
 			ep, seen := paths[sv.srv.ID]
 			if !seen {
@@ -707,6 +704,19 @@ func (s *Service) mirrorClientRoutes(ctx context.Context, srv routing.AIServer, 
 		out = append(out, route)
 	}
 	return out, nil
+}
+
+// newMirrorClientRoute is the client route of profile source ps (src, its
+// decoded config cfg; nil when unreadable) without endpoints, with the
+// extras (addMirrorClientExtras) for an agent declaring mirror_oci_ports.
+// The setup commands read the same routes (mirrorSetupSources), so what
+// they print matches what the agent's setup status compares.
+func newMirrorClientRoute(src routing.MirrorSource, ps routing.MirrorProfileSource, cfg map[string]string, extras bool) AgentMirrorRouteSourceDTO {
+	route := AgentMirrorRouteSourceDTO{Name: src.Name, Type: src.Type, Primary: ps.Primary, Endpoints: []AgentMirrorEndpointDTO{}}
+	if extras {
+		addMirrorClientExtras(&route, ps, cfg)
+	}
+	return route
 }
 
 // mirrorClientConfigKeys are, per type, the config values a client route

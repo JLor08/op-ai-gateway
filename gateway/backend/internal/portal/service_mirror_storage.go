@@ -270,8 +270,9 @@ func (s *Service) serverMirrorDTO(ctx context.Context, srv routing.AIServer, vie
 	pid := prof.ID
 	dto.ProfileID, dto.ProfileName = &pid, prof.Name
 	ociPorts := s.agentHas(srv.ID, AgentFeatureMirrorOCIPorts)
-	dto.SetupCommands = mirrorSetupCommands(prof, st.byID, client, id.ContainerAccess, ociPorts)
-	dto.OCIRoutes = mirrorOCIRoutes(prof, st.byID, client, ociPorts)
+	setup := newMirrorSetupInput(prof, st.byID, in.configs)
+	dto.SetupCommands = mirrorSetupCommands(setup, client, id.ContainerAccess, ociPorts)
+	dto.OCIRoutes = mirrorOCIRoutes(setup, client, ociPorts)
 	routes, err := s.mirrorClientRoutes(ctx, srv, prof, in)
 	if err != nil {
 		return ServerMirrorDTO{}, err
