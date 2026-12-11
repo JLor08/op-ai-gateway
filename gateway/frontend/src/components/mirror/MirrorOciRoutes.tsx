@@ -9,14 +9,20 @@ import { Box, Stack, Typography } from '@mui/material';
 import type { MirrorOCIRoute } from '../../api';
 import type { Translation } from '../shared/types';
 
+// The names a Docker Hub image reference may carry for the registry host.
+const DOCKER_HUB_HOSTS = ['docker.io', 'index.docker.io', 'registry-1.docker.io'];
+
 // rewrittenReference is the reference a pull of image uses through the
 // mirror: the registry host is dropped, the path and tag stay. An image
 // without a registry host (a Docker Hub short name) keeps its whole name.
 export function rewrittenReference(route: MirrorOCIRoute, image: string): string {
   let rest = image;
-  const prefix = `${route.registry}/`;
-  if (rest.startsWith(prefix)) {
-    rest = rest.slice(prefix.length);
+  const hosts = route.docker_hub ? [route.registry, ...DOCKER_HUB_HOSTS] : [route.registry];
+  for (const host of hosts) {
+    if (rest.startsWith(`${host}/`)) {
+      rest = rest.slice(host.length + 1);
+      break;
+    }
   }
   return `127.0.0.1:${route.port}/${rest}`;
 }

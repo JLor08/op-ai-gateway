@@ -15,6 +15,12 @@ afterEach(cleanup);
 describe('rewrittenReference', () => {
   it('drops the registry host and keeps path and tag', () => {
     expect(rewrittenReference(ghcr, 'ghcr.io/org/img:1')).toBe('127.0.0.1:7482/org/img:1');
+    for (const host of ['docker.io', 'index.docker.io', 'registry-1.docker.io']) {
+      expect(rewrittenReference(hub, `${host}/library/nginx`)).toBe('127.0.0.1:7481/library/nginx');
+    }
+    expect(rewrittenReference(ghcr, 'docker.io/library/nginx')).toBe(
+      '127.0.0.1:7482/docker.io/library/nginx',
+    );
     expect(rewrittenReference(hub, 'library/nginx')).toBe('127.0.0.1:7481/library/nginx');
   });
 });

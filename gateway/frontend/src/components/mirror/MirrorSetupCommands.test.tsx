@@ -38,6 +38,9 @@ describe('MirrorSetupCommands', () => {
         commands={[{ target: 'native', command: base, apt_toggles: true }]}
       />,
     );
+    expect(
+      screen.getByRole('checkbox', { name: t.mirrorSetupExclusive }),
+    ).toHaveAccessibleDescription(t.mirrorSetupExclusiveHelp);
     const warning = screen.getByText(t.mirrorSetupIgnoreValidUntilWarning);
     expect(warning.closest('.MuiAlert-colorWarning')).toBeNull();
     fireEvent.click(screen.getByRole('checkbox', { name: t.mirrorSetupExclusive }));

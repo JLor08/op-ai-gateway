@@ -5613,12 +5613,12 @@ const de = {
   mirrorCopyCommand: (a: string) => `Befehl für ${a} kopieren`,
   mirrorSetupExclusive: 'Nur über den Mirror (apt-Quellen exklusiv)',
   mirrorSetupExclusiveHelp:
-    'Entfernt die Standard-Paketquellen der Distribution, apt nutzt dann nur noch den Mirror.',
+    'Deaktiviert ursprüngliche apt-Einträge, deren Adressen der Mirror vollständig abdeckt (mit --remove wiederherstellbar). Andere Einträge bleiben aktiv, mit Warnung.',
   mirrorSetupIgnoreValidUntil: 'Valid-Until ignorieren',
   mirrorSetupIgnoreValidUntilWarning:
     'Signierte Paketlisten werden auch nach Ablauf ihrer Gültigkeit akzeptiert, solange der Mirror offline ist. Das schwächt den Schutz von apt vor veralteten Listen.',
   mirrorSetupDockerRestart:
-    'Danach den Docker-Dienst neu starten, damit er den Mirror als Registry-Mirror übernimmt.',
+    'Meldet mirror-setup, dass sich daemon.json geändert hat, Docker neu starten; das stoppt laufende Container.',
   mirrorServerPort: 'Port',
   errorMirrorPortUnavailable: 'Port nicht verfügbar',
   mirrorOciRoutesTitle: 'OCI-Images über den Mirror ziehen',
@@ -10682,12 +10682,12 @@ const en: PortalMessages = {
   mirrorCopyCommand: (a: string) => `Copy the command for ${a}`,
   mirrorSetupExclusive: 'Mirror only (exclusive apt sources)',
   mirrorSetupExclusiveHelp:
-    "Removes the distribution's default package sources, so apt uses only the mirror.",
+    'Disables original apt entries whose URIs the mirror fully covers (restorable with --remove). Other entries stay enabled, with a warning.',
   mirrorSetupIgnoreValidUntil: 'Ignore Valid-Until',
   mirrorSetupIgnoreValidUntilWarning:
     "Signed package lists keep being accepted after their validity period while the mirror is offline. This weakens apt's protection against stale lists.",
   mirrorSetupDockerRestart:
-    'Restart the Docker service afterwards so that it picks up the mirror as a registry mirror.',
+    'If mirror-setup reports that daemon.json changed, restart Docker; this stops running containers.',
   mirrorServerPort: 'Port',
   errorMirrorPortUnavailable: 'Port unavailable',
   mirrorOciRoutesTitle: 'Pulling OCI images through the mirror',

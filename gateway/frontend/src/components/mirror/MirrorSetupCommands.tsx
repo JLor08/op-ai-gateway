@@ -29,6 +29,7 @@ function SetupCommandRow({
 }: Readonly<{ t: Translation; command: MirrorSetupCommand }>) {
   const [exclusive, setExclusive] = useState(false);
   const [ignoreValidUntil, setIgnoreValidUntil] = useState(false);
+  const helpId = `mirror-exclusive-help-${command.target}`;
   const toggles = command.apt_toggles === true;
   const shown = toggles
     ? withAptToggles(command.command, exclusive, ignoreValidUntil)
@@ -45,11 +46,15 @@ function SetupCommandRow({
         <Stack>
           <FormControlLabel
             control={
-              <Checkbox checked={exclusive} onChange={(e) => setExclusive(e.target.checked)} />
+              <Checkbox
+                checked={exclusive}
+                onChange={(e) => setExclusive(e.target.checked)}
+                slotProps={{ input: { 'aria-describedby': helpId } }}
+              />
             }
             label={t.mirrorSetupExclusive}
           />
-          <Typography variant="caption" color="text.secondary">
+          <Typography id={helpId} variant="caption" color="text.secondary">
             {t.mirrorSetupExclusiveHelp}
           </Typography>
           <FormControlLabel
