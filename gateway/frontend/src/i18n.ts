@@ -5598,7 +5598,8 @@ const de = {
   mirrorServerFiles: 'Dateien',
   mirrorServerSetup: 'System-Einrichtung',
   mirrorServerSetupOptions: 'Erfasste Einrichtung',
-  mirrorServerSetupOutdated: 'Passt nicht mehr zum Profil: den Einrichtungsbefehl erneut ausführen',
+  mirrorServerSetupOutdated:
+    'Nicht wie vom Profil verlangt eingerichtet: den Einrichtungsbefehl erneut ausführen',
   mirrorServerSetupRecorded: (a: number, b: string) => {
     const rest = b ? `, ${b}` : '';
     return `Port ${a}${rest}`;
@@ -10667,7 +10668,7 @@ const en: PortalMessages = {
   mirrorServerFiles: 'Files',
   mirrorServerSetup: 'System setup',
   mirrorServerSetupOptions: 'Recorded setup',
-  mirrorServerSetupOutdated: 'No longer matches the profile: run the setup command again',
+  mirrorServerSetupOutdated: 'Not set up as the profile requires: run the setup command again',
   mirrorServerSetupRecorded: (a: number, b: string) => {
     const rest = b ? `, ${b}` : '';
     return `port ${a}${rest}`;
