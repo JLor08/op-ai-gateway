@@ -152,10 +152,11 @@ type daemonFile struct {
 // prepended to registry-mirrors, the bridge addresses appended to
 // insecure-registries, an entry already there not again. Without
 // /etc/docker, or with a daemon.json that is not a plain JSON object file
-// (readDaemon), nothing changes (with a warning), and the state records no
-// --docker source, so the setup status reads outdated rather than current
-// until a run can configure Docker. Only the strings actually added and the
-// keys created are recorded. Errors come back as ExitErrors
+// (readDaemon), nothing changes (with a warning), and the state records
+// neither the --docker source nor the container access the entries were
+// for (dockerNotConfigured), so the setup status reads outdated rather than
+// current until a run can configure Docker. Only the strings actually added
+// and the keys created are recorded. Errors come back as ExitErrors
 // naming what failed (the state, the backup or daemon.json).
 func (s *setup) applyDocker(st *state, f flags) error {
 	if s.keptDocker != nil {
@@ -168,13 +169,13 @@ func (s *setup) applyDocker(st *state, f flags) error {
 	}
 	if fi, err := os.Stat(s.abs(dockerDir)); err != nil || !fi.IsDir() {
 		s.say(msgPrefix + "Docker not installed (no /etc/docker); daemon.json not changed")
-		st.Docker = ""
+		st.dockerNotConfigured()
 		return nil
 	}
 	df, ok := s.readDaemon()
 	if !ok {
 		s.say(msgDaemonNotPlain)
-		st.Docker = ""
+		st.dockerNotConfigured()
 		return nil
 	}
 	d := &dockerState{Created: df.fi == nil}
@@ -382,13 +383,26 @@ func (s *setup) createDaemon(st *state, content []byte) error {
 	return nil
 }
 
+// dockerNotConfigured records that daemon.json was not changed: no --docker
+// source and, when --containers with --oci asked for insecure-registries
+// entries (dockerEntries), no container access, so the setup status, which
+// compares both with the document, reads outdated rather than current.
+func (st *state) dockerNotConfigured() {
+	st.Docker = ""
+	if len(st.OCI) > 0 {
+		st.Containers = false
+	}
+}
+
 // abandonDocker leaves a daemon.json that changed after it was read (or
 // appeared before it was created) as it is: the record goes from the state
-// first, then the backup (see abandonEdit).
+// first (with the --docker source and the container access it was for,
+// dockerNotConfigured), then the backup (see abandonEdit).
 func (s *setup) abandonDocker(st *state) error {
 	s.say(msgPrefix + daemonJSONPath + " changed while mirror-setup was editing it; not changed")
 	bk := st.DockerFile.Backup
 	st.DockerFile = nil
+	st.dockerNotConfigured()
 	var serr error
 	if err := s.writeState(st, false); err != nil {
 		serr = opErr(writeStateWhat, err)

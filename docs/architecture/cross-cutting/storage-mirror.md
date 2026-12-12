@@ -763,23 +763,22 @@ The `mirror_client` block reports per target (`native`, `wsl:<distro>`) a config
 optional `mirror-setup` **flags** the target's binary supports (`hf`, `no-pypi`, `apt`, `oci`,
 `docker`; the native binary all of them, a distro's helper `hf` and `no-pypi` only when it lists
 `mirror_env_hf`, and `apt`, `oci` and `docker` only when it lists `mirror_setup_apt_oci`).
-**`outdated`** means the state is one a failed restore left behind (`incomplete`,
-[§8](#8-system-setup-mirror-setup)), whatever else it records, since that restore may already have
-taken parts of the recorded setup away; or what `mirror-setup` recorded no longer matches the
-client's document, which the portal's command would change: another port; with a mirror section,
-another container access; when the system tools were set up, another pypi primary or other extras
-(in order), or, for a target whose binary supports `hf`, another Hugging Face source, since the
-system files name the sources; and, for a target whose binary supports the flag, other `apt`
-sources (names and their `base_url`, in profile order, compared as given), other OCI ports (names
-and ports, in profile order) or another Docker Hub source. The OCI ports compared are those of
-**the static port rule**: within `1024`..`65535`, not the client port, not an earlier source's;
-whether a port could be bound is ignored, since the portal's command names the ports by the same
-rule and a port that failed to bind could otherwise never become current (the source's own row
-shows `mirror.port_unavailable`). An absent recorded list reads as empty. The state may be of
-version 1, 2 or 3 ([§8](#8-system-setup-mirror-setup)); anything else is `unknown`. The status is
-computed against the current document on every report, for the WSL rows too (from the setup state
-of the last pass), so a profile change shows at once. The portal highlights an outdated target and
-asks to run its command again.
+**`outdated`** means the state is marked `incomplete` (a `mirror-setup` run failed or was killed
+part way, [§8](#8-system-setup-mirror-setup)), whatever else it records; or what `mirror-setup`
+recorded no longer matches the client's document, which the portal's command would change: another
+port; with a mirror section, another container access; when the system tools were set up, another
+pypi primary or other extras (in order), or, for a target whose binary supports `hf`, another
+Hugging Face source, since the system files name the sources; and, for a target whose binary
+supports the flag, other `apt` sources (names and their `base_url`, in profile order, compared as
+given), other OCI ports (names and ports, in profile order) or another Docker Hub source. The OCI
+ports compared are those of **the static port rule**: within `1024`..`65535`, not the client port,
+not an earlier source's; whether a port could be bound is ignored, since the portal's command names
+the ports by the same rule and a port that failed to bind could otherwise never become current (the
+source's own row shows `mirror.port_unavailable`). An absent recorded list reads as empty. The
+state may be of version 1, 2 or 3 ([§8](#8-system-setup-mirror-setup)); anything else is `unknown`.
+The status is computed against the current document on every report, for the WSL rows too (from the
+setup state of the last pass), so a profile change shows at once. The portal highlights an outdated
+target and asks to run its command again.
 
 ## 7. WSL distros
 
@@ -863,13 +862,16 @@ Usage errors exit 2, other failures 1.
   system tools, then apt, then `daemon.json`), so a rerun with other flags never stacks changes.
   What the restore would refuse is checked **before it changes anything**: a recorded
   `daemon.json` change whose file is now unreadable, larger than 1 MiB or no longer a JSON object
-  fails the run with every file and the state as they were. A restore that fails part way after
-  that (an I/O error: a full disk, a read-only remount) keeps the entries it could not undo in the
-  state and marks the state **`incomplete`**; nothing is applied, and the client's setup status
-  reads such a state as `outdated`, never `current` ([§6](#6-client-configuration)), because the
-  state still carries the old port, flags and sources while parts of that setup may be gone.
-  The next run that restores and applies writes a fresh state without the marker. An older agent
-  ignores the field, so it needs no new state version.
+  fails the run with every file and the state as they were. **A state marked `incomplete`**
+  describes a setup the host does not fully have, and the client's setup status reads it as
+  `outdated`, never `current` ([§6](#6-client-configuration)). Every state written while a run is
+  under way carries the marker: once the up-front checks pass, the restore journals the previous
+  state with it **before its first change**, so a run killed part way reads outdated; a restore
+  that fails part way (an I/O error: a full disk, a read-only remount) keeps the entries it could
+  not undo in the state, still marked, and applies nothing; and every journal write of the apply
+  carries it, as does the final state of an apply that failed. Only the final state of a
+  successful apply goes without it. An older agent ignores the field, so it needs no new state
+  version.
 - The state lives in `/etc/op-ai-mirror/state.json` (mode 0644 in a 0755 directory): port, flags,
   sources (the pypi primary and extras, the Hugging Face source, the `--apt` list as given with
   the files `--exclusive` edited, the `--oci` list, the `--docker` source), each written file with
@@ -965,25 +967,28 @@ Usage errors exit 2, other failures 1.
   added and the keys created are recorded. The file is left untouched, with a warning, when
   `/etc/docker` does not exist ("Docker not installed"), or when `daemon.json` is a link, not a
   regular file, unreadable, larger than 1 MiB, not a JSON object, or holds one of the two keys as
-  anything but an array of strings; the state then records no `--docker` source, so the setup
-  status reads outdated (not current) until a run can configure Docker. Otherwise the change is
-  journaled first, then a copy goes to the backup directory, then the file is replaced atomically
-  keeping its mode and owner (a new file is 0644), every other key's value kept, with the keys
-  sorted and indented by two spaces. A rerun that asks for exactly the recorded entries while the
-  file still holds them leaves file and record as they are, so an operator's reordering of
-  `registry-mirrors` stays and no restart is asked for. A `daemon.json` that is no longer a JSON
-  object when the restore comes fails the run before the restore changes any file (the apt files,
-  the system files, the `/etc/environment` block and the state stay as they are) and keeps the
-  record, so the run after the operator repaired it removes the entries. The restore removes
-  exactly the added strings (a key it created and left empty goes, and a file it created goes
-  when nothing else is left in it); when the copy holds the same JSON object, the copy's bytes
-  come back, the operator's formatting with them, and the copy is kept when no added string was
-  found and the file differs from it. **`mirror-setup`
-  never restarts Docker:** when a run changed `daemon.json`'s JSON object it prints "docker:
-  restart the Docker daemon to use the mirror (for example systemctl restart docker)" (after a
-  removal: "to stop using the mirror"); a restart stops the running containers. The `--oci` list
-  itself changes no file without `--docker` or `--containers`: other registries are pulled by
-  their rewritten reference `127.0.0.1:<port>/<image>`.
+  anything but an array of strings; the state then records no `--docker` source and, when
+  `--containers` with `--oci` asked for `insecure-registries` entries, no container access, so the
+  setup status reads outdated (not current) until a run can configure Docker. Otherwise the change
+  is journaled first, then a copy goes to the backup directory, then the file is replaced
+  atomically keeping its mode and owner (a new file is 0644), every other key's value kept, with
+  the keys sorted and indented by two spaces. A file that changed after it was read (or appeared
+  before it was created) is left alone the same way: the record and the copy go again, and the
+  state records neither the `--docker` source nor that container access. A rerun that asks for
+  exactly the recorded entries while the file still holds them leaves file and record as they are,
+  so an operator's reordering of `registry-mirrors` stays and no restart is asked for. A
+  `daemon.json` that is no longer a JSON object when the restore comes fails the run before the
+  restore changes any file (the apt files, the system files, the `/etc/environment` block and the
+  state stay as they are) and keeps the record, so the run after the operator repaired it removes
+  the entries. The restore removes exactly the added strings (a key it created and left empty goes,
+  and a file it created goes when nothing else is left in it); when the copy holds the same JSON
+  object, the copy's bytes come back, the operator's formatting with them, and the copy is kept
+  when no added string was found and the file differs from it. **`mirror-setup` never restarts
+  Docker:** when a run changed `daemon.json`'s JSON object it prints "docker: restart the Docker
+  daemon to use the mirror (for example systemctl restart docker)" (after a removal: "to stop using
+  the mirror"); a restart stops the running containers. The `--oci` list itself changes no file
+  without `--docker` or `--containers`: other registries are pulled by their rewritten reference
+  `127.0.0.1:<port>/<image>`.
 - **`--remove` restores** each backup to its path; keeps a file the operator took over (the
   marker line removed), together with its backup; removes a directory only if it created it and
   it is still an empty real directory, never an operator's link or file that replaced it; deletes

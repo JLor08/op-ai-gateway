@@ -1449,8 +1449,9 @@ What it guarantees:
   a rerun with other flags, or after an interruption, never stacks changes. A state that records
   apt, OCI ports or Docker is version 3; an older agent refuses it instead of restoring part of
   it. A `daemon.json` the restore cannot read as a JSON object fails the run before any file is
-  restored; a restore that fails part way (a full disk, a read-only remount) keeps what it could
-  not undo in the state and marks it `incomplete`, and nothing new is applied.
+  restored. While a run is under way, and after one that failed (a full disk, a read-only
+  remount), the state is marked `incomplete`; a failed restore keeps what it could not undo in it
+  and applies nothing. Only a run that finishes writes the state without the marker.
 - **Backups.** A file the operator owns (or a link) at a target path is moved to
   `/etc/op-ai-mirror/backup/` (mode 0700) before the managed file is written; while an earlier
   backup is kept, a new one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves
@@ -1486,8 +1487,11 @@ What it guarantees:
   `insecure-registries`; an entry already there is not added again, every other key is kept, and
   only what was added is recorded and later removed. The file is left alone, with a warning, when
   `/etc/docker` is missing or `daemon.json` is a link, not a regular file, larger than 1 MiB, not
-  a JSON object, or has one of the two keys as anything but an array of strings. A rerun that
-  asks for the same entries leaves the file as it is. **`mirror-setup` never restarts Docker.**
+  a JSON object, has one of the two keys as anything but an array of strings, or changes while
+  `mirror-setup` edits it; the state then records no Docker Hub source (and, for the
+  `insecure-registries` entries of `--containers`, no container access), so the setup reads
+  `outdated` until a run can configure Docker. A rerun that asks for the same entries leaves the
+  file as it is. **`mirror-setup` never restarts Docker.**
   When it changed `daemon.json` it prints "docker: restart the Docker daemon to use the mirror (for
   example systemctl restart docker)" (after `--remove`: "to stop using the mirror"); restarting
   Docker stops the running containers. Docker uses `registry-mirrors` for Docker Hub only: pull
@@ -1506,8 +1510,9 @@ flags the binary supports (`hf`, `no-pypi`, `apt`, `oci`, `docker`; in a WSL dis
 `no-pypi` only when its helper lists `mirror_env_hf`, and `apt`, `oci` and `docker` only when it
 lists `mirror_setup_apt_oci`). A changed pypi primary, extras or Hugging Face source makes a
 system-tools setup `outdated`, and so do changed apt sources (names or URLs), OCI ports or Docker
-Hub source for a target whose binary supports those flags. A state marked `incomplete` (a failed
-restore) is always `outdated`: run the command again once the cause is fixed. See
+Hub source for a target whose binary supports those flags. A state marked `incomplete` (a run
+that failed or was killed part way) is always `outdated`: run the command again once the cause is
+fixed. See
 [Storage Mirror §8](../docs/architecture/cross-cutting/storage-mirror.md#8-system-setup-mirror-setup).
 
 ## Privileged helper (Linux)

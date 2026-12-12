@@ -6,6 +6,7 @@ package mirrorsetup
 import (
 	"bytes"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -165,4 +166,150 @@ func TestRestorePartialFailureMarksStateIncomplete(t *testing.T) {
 		t.Fatalf("state after the repair run = %v, want no incomplete marker", st)
 	}
 	readFile(t, rooted(o, pipConfPath))
+}
+
+// TestApplyFailureMarksStateIncomplete: an apply that fails part way (here
+// uv.toml, after pip.conf was written: /etc/uv is a file) writes its final
+// state with "incomplete", so the setup status cannot read current for a
+// setup that is only half there; the next successful run clears it.
+func TestApplyFailureMarksStateIncomplete(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, "/etc/uv"), []byte("not a directory\n"), 0o644)
+	if err := Run(o, []string{"--system-tools"}, io.Discard); err == nil {
+		t.Fatal("Run succeeded although uv.toml could not be written")
+	}
+	readFile(t, rooted(o, pipConfPath))
+	if st := readState(t, o); st["incomplete"] != true || st["system_tools"] != true {
+		t.Fatalf("state after a failed apply = %v, want incomplete", st)
+	}
+	if err := os.Remove(rooted(o, "/etc/uv")); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, o, "--system-tools")
+	if st := readState(t, o); st["incomplete"] != nil {
+		t.Fatalf("state after a successful run = %v, want no incomplete marker", st)
+	}
+}
+
+// TestApplyJournalStateIsIncomplete: every journal write of apply carries
+// "incomplete", so a run killed after a change (here: its final state write
+// fails, leaving the last journal state on disk) reads outdated, not
+// current; only the final state of a successful apply clears it.
+func TestApplyJournalStateIsIncomplete(t *testing.T) {
+	o := testOptions(t)
+	testHookWriteState = func(final bool) error {
+		if final {
+			return errors.New("injected kill before the final state")
+		}
+		return nil
+	}
+	defer func() { testHookWriteState = nil }()
+	if err := Run(o, []string{"--system-tools", "--oci", ociArg}, io.Discard); err == nil {
+		t.Fatal("Run succeeded although the final state write failed")
+	}
+	testHookWriteState = nil
+	if st := readState(t, o); st["incomplete"] != true {
+		t.Fatalf("journal state = %v, want incomplete", st)
+	}
+	mustRun(t, o, "--system-tools", "--oci", ociArg)
+	if st := readState(t, o); st["incomplete"] != nil {
+		t.Fatalf("final state = %v, want no incomplete marker", st)
+	}
+}
+
+// TestDockerNotConfiguredRecordsNoDockerOrContainers: when daemon.json is
+// not changed -- the edit abandoned because the file changed meanwhile, the
+// file not a plain JSON object, or no /etc/docker -- the state records
+// neither the --docker source nor, when --containers with --oci asked for
+// insecure-registries entries, container access, so the setup status reads
+// outdated instead of current.
+func TestDockerNotConfiguredRecordsNoDockerOrContainers(t *testing.T) {
+	args := []string{"--containers", "--oci", ociArg, "--docker", "dockerhub"}
+	check := func(t *testing.T, o Options) {
+		t.Helper()
+		st := readState(t, o)
+		if st["docker"] != nil || st["containers"] != false || st["docker_file"] != nil || st["oci"] == nil {
+			t.Fatalf("state = %v, want the oci ports, no docker source, no container access", st)
+		}
+	}
+	t.Run("abandoned", func(t *testing.T) {
+		o := testOptions(t)
+		writeFile(t, rooted(o, daemonJSONPath), []byte(daemonWithMirror), 0o644)
+		testHookWriteState = func(final bool) error {
+			if !final {
+				writeFile(t, rooted(o, daemonJSONPath), []byte(`{"debug":true}`), 0o644)
+			}
+			return nil
+		}
+		defer func() { testHookWriteState = nil }()
+		out := mustRun(t, o, args...)
+		testHookWriteState = nil
+		if !strings.Contains(out, "changed while mirror-setup was editing it") {
+			t.Fatalf("output %q lacks the abandon message", out)
+		}
+		check(t, o)
+	})
+	t.Run("abandoned insecure only", func(t *testing.T) {
+		o := testOptions(t)
+		writeFile(t, rooted(o, daemonJSONPath), []byte(daemonWithMirror), 0o644)
+		testHookWriteState = func(final bool) error {
+			if !final {
+				writeFile(t, rooted(o, daemonJSONPath), []byte(`{"debug":true}`), 0o644)
+			}
+			return nil
+		}
+		defer func() { testHookWriteState = nil }()
+		mustRun(t, o, "--containers", "--oci", ociArg)
+		testHookWriteState = nil
+		check(t, o)
+	})
+	t.Run("not plain", func(t *testing.T) {
+		o := testOptions(t)
+		writeFile(t, rooted(o, daemonJSONPath), []byte(`{"registry-mirrors":`), 0o644)
+		mustRun(t, o, args...)
+		check(t, o)
+	})
+	t.Run("not installed", func(t *testing.T) {
+		o := testOptions(t)
+		mustRun(t, o, args...)
+		check(t, o)
+	})
+	t.Run("containers without oci keeps its record", func(t *testing.T) {
+		// --containers without --oci asks for no daemon.json entry, so its
+		// record stays.
+		o := testOptions(t)
+		mustRun(t, o, "--containers")
+		if st := readState(t, o); st["containers"] != true {
+			t.Fatalf("state = %v, want container access recorded", st)
+		}
+	})
+}
+
+// TestRestoreJournalsIncompleteBeforeTheFirstChange: once the up-front
+// checks pass, restore writes the state with "incomplete" before it changes
+// the first file, so a run killed part way through the restore reads
+// outdated; the run that finishes writes a state without it.
+func TestRestoreJournalsIncompleteBeforeTheFirstChange(t *testing.T) {
+	o := testOptions(t)
+	writeFile(t, rooted(o, ubuntuSourcesPath), []byte(ubuntuSources), 0o644)
+	args := []string{"--system-tools", "--apt", ubuntuArgs, "--exclusive"}
+	mustRun(t, o, args...)
+	original := rooted(o, ubuntuSourcesPath)
+	var atFirstChange []byte
+	renameFile = func(from, to string) error {
+		// The re-enable of the disabled original is restore's first change.
+		if to == original && atFirstChange == nil {
+			atFirstChange = readFile(t, rooted(o, statePath))
+		}
+		return os.Rename(from, to)
+	}
+	defer func() { renameFile = os.Rename }()
+	mustRun(t, o, args...)
+	renameFile = os.Rename
+	if !strings.Contains(string(atFirstChange), `"incomplete":true`) {
+		t.Fatalf("state at restore's first change = %s, want incomplete", atFirstChange)
+	}
+	if st := readState(t, o); st["incomplete"] != nil {
+		t.Fatalf("final state = %v, want no incomplete marker", st)
+	}
 }

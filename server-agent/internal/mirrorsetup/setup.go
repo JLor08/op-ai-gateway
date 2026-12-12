@@ -214,13 +214,16 @@ type state struct {
 	OCI        []ociPort    `json:"oci,omitempty"`
 	Docker     string       `json:"docker,omitempty"`
 	DockerFile *dockerState `json:"docker_file,omitempty"`
-	// Incomplete marks a state a failed restore wrote: it keeps the entries
-	// that could not be undone and the old setup description (port, flags,
-	// sources), while other parts of that setup may already be gone. The
-	// agent's setup status reads such a state as outdated, never current,
-	// whatever its description says. Only restore sets it; apply always
-	// writes a fresh state without it. An older agent ignores the field (a
-	// plain json.Unmarshal), so it needs no new state version.
+	// Incomplete marks a state whose description (port, flags, sources) the
+	// host does not fully have: every state written while a run is under
+	// way -- restore's journal before its first change, a failed restore's
+	// remaining entries, each of apply's journal writes, the final state of
+	// a failed apply -- carries it, and only the final state of a
+	// successful apply goes without it. So a run that failed or was killed
+	// part way never reads as set up: the agent's setup status reads such a
+	// state as outdated, never current, whatever its description says. An
+	// older agent ignores the field (a plain json.Unmarshal), so it needs no
+	// new state version.
 	Incomplete bool   `json:"incomplete,omitempty"`
 	At         string `json:"at"`
 }
@@ -551,13 +554,19 @@ func validBackup(backup string) bool {
 // What can be refused before anything changes is checked first
 // (checkRestore): a daemon.json that is no longer a plain JSON object fails
 // the run with no file and no state touched, instead of after the twin,
-// the files and the /etc/environment block are already gone. A failure
-// after that (an I/O error part way) writes the remaining entries with
-// Incomplete set, so the setup status reads outdated rather than current
-// for a setup restore has already partly taken away.
+// the files and the /etc/environment block are already gone. Then, before
+// the first change, the state is journaled with Incomplete set, so a run
+// killed part way reads outdated rather than current; a failure part way
+// (an I/O error) writes the remaining entries, still Incomplete.
 func (s *setup) restore(prev *state) error {
 	if err := s.checkRestore(prev); err != nil {
 		return opErr("restore the previous setup", err)
+	}
+	if !prev.Incomplete {
+		prev.Incomplete = true
+		if err := s.writeState(prev, false); err != nil {
+			return opErr(writeStateWhat, err)
+		}
 	}
 	var errs []error
 	if prev.Apt != nil {
@@ -590,7 +599,6 @@ func (s *setup) restore(prev *state) error {
 		return nil
 	}
 	prev.Files = left
-	prev.Incomplete = true
 	if err := s.writeState(prev, true); err != nil {
 		errs = append(errs, err)
 	}
@@ -754,12 +762,13 @@ func (s *setup) finishRemove(had bool) error {
 // Each file is journaled in the state before it is touched (writeManaged),
 // so whatever happens afterwards -- a failed write, a failed final state, a
 // killed process -- the state names every change and --remove (or the next
-// run) can undo it.
+// run) can undo it. Every journal write carries Incomplete, and so does the
+// final state when a change failed: only a successful apply clears it.
 func (s *setup) apply(f flags) error {
 	st := &state{
 		Version: stateVersion, Port: f.port, SystemTools: f.systemTools, Containers: f.containers,
 		PyPI: f.pypi, PyPIExtra: f.pypiExtra, HF: f.hf, Files: []fileEntry{},
-		OCI: f.oci, Docker: f.docker,
+		OCI: f.oci, Docker: f.docker, Incomplete: true,
 		// Journaled from the first state write on: the entries stay in
 		// daemon.json throughout.
 		DockerFile: s.keptDocker,
@@ -769,6 +778,7 @@ func (s *setup) apply(f flags) error {
 		st.Apt = &aptState{Requested: f.apt}
 	}
 	err := s.applyChanges(st, f)
+	st.Incomplete = err != nil
 	if serr := s.writeState(st, true); serr != nil {
 		err = errors.Join(err, opErr(writeStateWhat, serr))
 	}
