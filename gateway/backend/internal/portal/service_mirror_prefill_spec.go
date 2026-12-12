@@ -26,9 +26,14 @@ const (
 	mirrorPrefillUVType = "pypi"
 	mirrorHFType        = "huggingface"
 	mirrorFilesType     = "files"
-	// mirrorFilesBaseURLField is the files source config value its entries
-	// must lie below (mirrorFilesURLCovered).
-	mirrorFilesBaseURLField = "base_url"
+	mirrorAptType       = "apt"
+	mirrorOCIType       = "oci"
+	// mirrorBaseURLField is the config value holding a source's upstream
+	// base URL in the files, apt and oci descriptors: a files entry must lie
+	// below it (mirrorFilesURLCovered), an oci reference's domain must be its
+	// host (mirrorOCIRefCovered), and an apt source's travels to the client
+	// (mirrorClientConfigKeys).
+	mirrorBaseURLField = "base_url"
 )
 
 // mirrorPrefillSpecCheckers check one trimmed, printable spec of their type
@@ -39,6 +44,8 @@ var mirrorPrefillSpecCheckers = map[string]func(spec string) (canonical, subject
 	mirrorPrefillUVType: canonicalIsSubject(checkPypiPrefillSpec),
 	mirrorHFType:        canonicalIsSubject(checkHFPrefillSpec),
 	mirrorFilesType:     checkFilesPrefillSpec,
+	mirrorAptType:       canonicalIsSubject(checkAptPrefillSpec),
+	mirrorOCIType:       checkOCIPrefillSpec,
 }
 
 // canonicalIsSubject adapts a checker whose coverage subject is its
@@ -62,6 +69,15 @@ var mirrorPrefillJSONSpecs = map[string]bool{mirrorHFType: true, mirrorFilesType
 // type's source rechecks the profiles holding it (recheckSourceProfiles).
 var mirrorPrefillCoverage = map[string]func(subject string, configs []map[string]string) bool{
 	mirrorFilesType: mirrorFilesURLCovered,
+	mirrorOCIType:   mirrorOCIRefCovered,
+}
+
+// mirrorPrefillCoverageSubject names what a coverage rule matches, for the
+// refusal of an uncovered entry ("no files source of the profile covers the
+// URL").
+var mirrorPrefillCoverageSubject = map[string]string{
+	mirrorFilesType: "the URL",
+	mirrorOCIType:   "the registry",
 }
 
 // checkPypiPrefillSpec is the pypi line screen (checkMirrorPrefillSpecLine);
@@ -354,7 +370,7 @@ func mirrorFilesPath(p string) bool {
 func mirrorFilesURLCovered(fileURL string, configs []map[string]string) bool {
 	bases := make([]string, 0, len(configs))
 	for _, cfg := range configs {
-		if base := cfg[mirrorFilesBaseURLField]; base != "" {
+		if base := cfg[mirrorBaseURLField]; base != "" {
 			bases = append(bases, base)
 		}
 	}
@@ -369,5 +385,116 @@ func mirrorFilesCovers(rawURL string, bases []string) bool {
 		base = strings.TrimSuffix(base, "/")
 		rest, ok := strings.CutPrefix(rawURL, base+"/")
 		return base != "" && ok && rest != ""
+	})
+}
+
+// The apt and oci spec rules below mirror the agent's: the apt package spec
+// of server-agent/internal/mirror/apt (packageSpecRe, maxPackageSpec) and the
+// docker reference grammar of server-agent/internal/mirror/oci
+// (ParseReference), re-implemented because the modules share no code. A spec
+// the agent would refuse is refused when the list is saved.
+
+// maxMirrorAptSpecBytes bounds an apt spec (the agent's maxPackageSpec).
+const maxMirrorAptSpecBytes = 200
+
+// mirrorAptSpecRE is an apt package name, optionally pinned to a version
+// (name=version): no option, no release or architecture qualifier.
+var mirrorAptSpecRE = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]+(=[0-9][A-Za-z0-9.+~:-]{0,127})?$`)
+
+// checkAptPrefillSpec checks an apt spec: a package name of lower-case
+// alphanumerics and + . - (at least two characters, not starting with a
+// symbol), optionally "=" and a version starting with a digit, at most 200
+// bytes. The canonical spec is the spec itself.
+func checkAptPrefillSpec(spec string) (string, string) {
+	if len(spec) > maxMirrorAptSpecBytes || !mirrorAptSpecRE.MatchString(spec) {
+		return "", "not a package name, optionally =version, of at most 200 bytes"
+	}
+	return spec, ""
+}
+
+// Docker reference grammar (the agent's oci package).
+const (
+	// maxMirrorOCINameBytes bounds a repository name, with its domain when
+	// it names one (the distribution spec's limit).
+	maxMirrorOCINameBytes = 255
+	// mirrorDockerHubDomain is the registry of a reference without a domain.
+	mirrorDockerHubDomain = "docker.io"
+	// mirrorOCILibraryPrefixField is the oci source config value that marks
+	// the Docker Hub source (it maps official image names to library/<name>).
+	mirrorOCILibraryPrefixField = "library_prefix"
+)
+
+var (
+	mirrorOCINameRE   = regexp.MustCompile(`^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$`)
+	mirrorOCITagRE    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+	mirrorOCIDigestRE = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+	mirrorOCIDomainRE = regexp.MustCompile(`^(localhost|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*)(:[0-9]{1,5})?$`)
+	// mirrorDockerHubDomains are the domains that name Docker Hub ("" is a
+	// reference without one); the agent's prefill matches them the same way.
+	mirrorDockerHubDomains = []string{"", mirrorDockerHubDomain, "index.docker.io", "registry-1.docker.io"}
+)
+
+// checkOCIPrefillSpec checks an image reference in the docker grammar,
+// [domain/]name[:tag|@sha256:<hex>]: the first path component is the domain
+// when it holds a "." or ":", is "localhost" or has an upper-case letter (it
+// is lower-cased); a reference with both a tag and a digest, or another
+// digest algorithm, is refused. The canonical spec is the spec itself (the
+// resolver parses it the same way); the subject is the domain, Docker Hub's
+// spellings normalized to docker.io.
+func checkOCIPrefillSpec(spec string) (canonical, domain, reason string) {
+	const refused = "not an image reference [registry/]name[:tag|@sha256:digest]"
+	rest, digest, hasDigest := strings.Cut(spec, "@")
+	if hasDigest && !mirrorOCIDigestRE.MatchString(digest) {
+		return "", "", refused
+	}
+	rest, tag, ok := cutMirrorOCITag(rest)
+	if !ok || (hasDigest && tag != "") {
+		return "", "", refused
+	}
+	domain, name, ok := cutMirrorOCIDomain(rest)
+	if !ok || len(name) > maxMirrorOCINameBytes || !mirrorOCINameRE.MatchString(name) ||
+		(domain != "" && len(domain)+1+len(name) > maxMirrorOCINameBytes) {
+		return "", "", refused
+	}
+	if slices.Contains(mirrorDockerHubDomains, domain) {
+		domain = mirrorDockerHubDomain
+	}
+	return spec, domain, ""
+}
+
+// cutMirrorOCITag splits a ":<tag>" after the last "/" off s; false when the
+// tag is not a valid tag.
+func cutMirrorOCITag(s string) (rest, tag string, ok bool) {
+	i := strings.LastIndex(s, ":")
+	if i <= strings.LastIndex(s, "/") {
+		return s, "", true
+	}
+	return s[:i], s[i+1:], mirrorOCITagRE.MatchString(s[i+1:])
+}
+
+// cutMirrorOCIDomain splits the registry domain (lower-cased) off s when its
+// first component is one; false when that domain is malformed.
+func cutMirrorOCIDomain(s string) (domain, rest string, ok bool) {
+	first, after, found := strings.Cut(s, "/")
+	if !found || (!strings.ContainsAny(first, ".:") && first != "localhost" && strings.ToLower(first) == first) {
+		return "", s, true
+	}
+	domain = strings.ToLower(first)
+	return domain, after, mirrorOCIDomainRE.MatchString(domain)
+}
+
+// mirrorOCIRefCovered reports whether the oci source configs cover an image
+// reference of domain (checkOCIPrefillSpec's subject) the way the resolver
+// picks its source: Docker Hub needs a source with library_prefix "true",
+// any other registry one whose base URL host equals the domain (compared
+// lower-case, without a ":443").
+func mirrorOCIRefCovered(domain string, configs []map[string]string) bool {
+	if domain == mirrorDockerHubDomain {
+		return slices.ContainsFunc(configs, func(cfg map[string]string) bool { return cfg[mirrorOCILibraryPrefixField] == "true" })
+	}
+	want := strings.TrimSuffix(strings.ToLower(domain), ":443")
+	return slices.ContainsFunc(configs, func(cfg map[string]string) bool {
+		u, err := url.Parse(cfg[mirrorBaseURLField])
+		return err == nil && u.Host != "" && strings.TrimSuffix(strings.ToLower(u.Host), ":443") == want
 	})
 }

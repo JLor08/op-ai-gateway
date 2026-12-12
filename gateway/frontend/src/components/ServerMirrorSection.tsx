@@ -33,6 +33,8 @@ import { SelectField } from './shared/SelectField';
 import { ConfirmDialog } from './shared/ConfirmDialog';
 import { CurlRow } from './shared/CurlRow';
 import { StatusChip } from './shared/StatusChip';
+import { MirrorSetupCommands } from './mirror/MirrorSetupCommands';
+import { MirrorOciRoutes } from './mirror/MirrorOciRoutes';
 import { mirrorCodeLabel, mirrorStateLabel, mirrorStateStatus } from './mirror/mirrorStates';
 
 export type ServerMirrorApi = Pick<
@@ -248,6 +250,7 @@ export function ServerMirrorSection({
               <TableRow>
                 <TableCell>{t.mirrorColName}</TableCell>
                 <TableCell>{t.mirrorColState}</TableCell>
+                <TableCell>{t.mirrorServerPort}</TableCell>
                 <TableCell>{t.mirrorServerActiveServer}</TableCell>
               </TableRow>
             </TableHead>
@@ -260,7 +263,13 @@ export function ServerMirrorSection({
                       status={mirrorStateStatus(s.state)}
                       label={mirrorStateLabel(s.state, t)}
                     />
+                    {s.code && (
+                      <Typography variant="caption" sx={{ display: 'block' }}>
+                        {mirrorCodeLabel(s.code, t)}
+                      </Typography>
+                    )}
                   </TableCell>
+                  <TableCell>{s.port ? s.port : '-'}</TableCell>
                   <TableCell>{s.active_server_id || '-'}</TableCell>
                 </TableRow>
               ))}
@@ -349,26 +358,8 @@ export function ServerMirrorSection({
           </Table>
         )}
 
-        {mirror.setup_commands.length > 0 && (
-          <Box>
-            <Typography variant="subtitle2">{t.mirrorServerSetupCommands}</Typography>
-            <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
-              {t.mirrorServerSetupCommandsHelp}
-            </Typography>
-            <Stack spacing={1}>
-              {mirror.setup_commands.map((c) => (
-                <Box key={c.target}>
-                  <Typography variant="caption">{c.target}</Typography>
-                  <CurlRow
-                    command={c.command}
-                    copyLabel={t.mirrorCopyCommand(c.target)}
-                    testId={`server-mirror-command-${c.target}`}
-                  />
-                </Box>
-              ))}
-            </Stack>
-          </Box>
-        )}
+        <MirrorSetupCommands t={t} commands={mirror.setup_commands} />
+        <MirrorOciRoutes t={t} routes={mirror.oci_routes ?? []} />
         {mirror.profile_id && mirror.declared && client && mirror.setup_commands.length === 0 && (
           <Typography variant="body2" color="text.secondary">
             {t.mirrorServerNoSetupCommands}

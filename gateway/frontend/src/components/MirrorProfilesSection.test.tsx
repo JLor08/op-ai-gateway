@@ -7,7 +7,13 @@ import { MirrorProfilesSection } from './MirrorProfilesSection';
 import { messages } from '../i18n';
 import { PortalApiError } from '../api';
 import type { MirrorProfile, MirrorSource } from '../api';
-import { filesType, hfType, pypiType } from './mirror/__fixtures__/mirrorFixtures';
+import {
+  aptType,
+  filesType,
+  hfType,
+  ociType,
+  pypiType,
+} from './mirror/__fixtures__/mirrorFixtures';
 
 const t = messages.de;
 afterEach(cleanup);
@@ -32,6 +38,8 @@ const sources = [
   source('h1', 'hf', 'huggingface'),
   source('h2', 'hf-eu', 'huggingface'),
   source('f1', 'github', 'files'),
+  source('a1', 'ubuntu', 'apt'),
+  source('o1', 'dockerhub', 'oci'),
 ];
 
 const profile: MirrorProfile = {
@@ -61,7 +69,7 @@ function renderIt(profiles: MirrorProfile[] = [profile], extra: Record<string, u
     <MirrorProfilesSection
       t={t}
       api={api as never}
-      types={[pypiType, hfType, filesType]}
+      types={[pypiType, hfType, filesType, aptType, ociType]}
       sources={sources}
       profiles={profiles}
       onChanged={vi.fn()}
@@ -263,6 +271,51 @@ describe('MirrorProfilesSection', () => {
         { type: 'files', spec: '{"url":"https://github.com/o/r/releases/download/v1/a.bin"}' },
       ],
     });
+  });
+
+  it('shows the port offset of an oci source in the editor', () => {
+    const withOci: MirrorProfile = {
+      ...profile,
+      target: { oci_platform: 'linux/amd64' },
+      sources: [
+        { source_id: 'o1', name: 'dockerhub', type: 'oci', primary: false, port_offset: 1 },
+      ],
+      prefill: [{ type: 'oci', spec: 'ubuntu:24.04' }],
+    };
+    renderIt([withOci]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorEdit }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).toContain(t.mirrorProfilePortOffset(1));
+    expect(within(dialog).getByText(t.mirrorPrefillOciPlatform('linux/amd64'))).toBeTruthy();
+  });
+
+  it('fills the oci platform from the descriptor default, not a literal', async () => {
+    const api = renderIt([]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorProfileAdd }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'imgs' } });
+    addSource('dockerhub', 'oci');
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
+    expect(within(dialog).getByText(t.mirrorPrefillOciPlatform('linux/amd64'))).toBeTruthy();
+    expect(api.createMirrorProfile).not.toHaveBeenCalled();
+  });
+
+  it('saves an apt row as a plain spec', async () => {
+    const api = renderIt([]);
+    fireEvent.click(screen.getByRole('button', { name: t.mirrorProfileAdd }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'debs' } });
+    addSource('ubuntu', 'apt');
+    fireEvent.change(within(dialog).getByLabelText(/^codename/), { target: { value: 'noble' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorPrefillAddEntry }));
+    fireEvent.change(within(dialog).getByLabelText(t.mirrorPrefillAptPackage), {
+      target: { value: 'curl' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: t.mirrorSave }));
+    await waitFor(() => expect(api.createMirrorProfile).toHaveBeenCalledTimes(1));
+    expect(api.createMirrorProfile).toHaveBeenCalledWith(
+      expect.objectContaining({ prefill: [{ type: 'apt', spec: 'curl' }] }),
+    );
   });
 
   it('surfaces the gateway refusal of an uncovered files entry', async () => {

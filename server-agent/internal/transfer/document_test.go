@@ -226,6 +226,25 @@ func TestRouteSourceConfigRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRouteSourcePortOffset(t *testing.T) {
+	var s MirrorRouteSource
+	if err := json.Unmarshal([]byte(`{"name":"dockerhub","type":"oci","port_offset":0}`), &s); err != nil || s.PortOffset == nil || *s.PortOffset != 0 {
+		t.Fatalf("decoded %+v, %v; want offset 0", s, err)
+	}
+	raw, _ := json.Marshal(s)
+	if !strings.Contains(string(raw), `"port_offset":0`) {
+		t.Fatalf("encoded %s, want port_offset", raw)
+	}
+	var none MirrorRouteSource
+	if err := json.Unmarshal([]byte(`{"name":"pypi","type":"pypi"}`), &none); err != nil || none.PortOffset != nil {
+		t.Fatalf("decoded %+v, %v; want nil offset", none, err)
+	}
+	raw, _ = json.Marshal(none)
+	if strings.Contains(string(raw), "port_offset") {
+		t.Fatalf("encoded %s, want no port_offset", raw)
+	}
+}
+
 func TestParseDocumentCacheLists(t *testing.T) {
 	doc, err := parseDocument([]byte(`{"etag":"x","storage":{"mirror":{"retention":{"mode":"keep","max_bytes":0},"cache_lists":[{"id":"l1","source":"pypi","prefix":"files/","after":"files/a","limit":50}],"cache_deletes":[{"id":"d","source":"pypi","prefix":"p/"}],"cache_entry_deletes":[{"id":"e","source":"pypi","key":"p/k"}]}}}`))
 	if err != nil {

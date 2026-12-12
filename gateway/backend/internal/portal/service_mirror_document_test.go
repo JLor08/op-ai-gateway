@@ -5,6 +5,7 @@ package portal
 
 import (
 	"encoding/json"
+	"maps"
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
@@ -622,7 +623,8 @@ func TestMirrorUnreadableSourceConfigLoggedOnce(t *testing.T) {
 
 // A prefill run's document carries each source's config, so the resolver can
 // match a files URL to a source it does not serve itself; the AI client
-// section never carries a config.
+// section of an agent without mirror_oci_ports carries no config (and hf
+// and files sources have no client config keys anyway).
 func TestPrefillRunDocCarriesConfig(t *testing.T) {
 	m := newPrefillFixture(t)
 	for _, id := range []string{m.st.ID, m.both.ID} {
@@ -659,5 +661,68 @@ func TestPrefillRunDocCarriesConfig(t *testing.T) {
 	raw, _ := json.Marshal(doc.Mirror)
 	if strings.Contains(string(raw), `"config"`) {
 		t.Fatalf("client section JSON carries config: %s", raw)
+	}
+}
+
+// TestClientSectionPortOffsetsAndConfig: for an agent declaring
+// mirror_oci_ports, an oci route carries its port offset and an own-port
+// source's client config (library_prefix only on the Docker Hub source), an
+// apt route its base_url, a pypi route no config; an agent without the
+// feature gets neither offsets nor config.
+func TestClientSectionPortOffsetsAndConfig(t *testing.T) {
+	m := newMirrorDocFixture(t)
+	m.reportServe(t, m.st.ID, mirrorPypiType(1), mirrorAptTypeDTO(), mirrorOCITypeDTO())
+	pypi := m.source(t, "pypi", "https://pypi.org/simple", "")
+	apt := m.typedSource(t, "ubuntu", "apt", ubuntuAptConfig())
+	hub := m.typedSource(t, "dockerhub", "oci", dockerHubConfig())
+	ghcr := m.typedSource(t, "ghcr", "oci", map[string]string{"base_url": "https://ghcr.io", "auth_host": "ghcr.io", "library_prefix": "false"})
+	p, err := m.svc.CreateMirrorProfile(m.e.ctx, m.system, MirrorProfileRequest{
+		Name: "p", Target: map[string]string{"platform": "linux-x86_64", "python_version": "3.12", "codename": "noble"},
+		Sources: []MirrorProfileSourceRequest{{SourceID: pypi.ID, Primary: true}, {SourceID: apt.ID}, {SourceID: hub.ID}, {SourceID: ghcr.ID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.serve(t, m.st.ID, true, StorageMirrorSourceRequest{SourceID: pypi.ID}, StorageMirrorSourceRequest{SourceID: apt.ID},
+		StorageMirrorSourceRequest{SourceID: hub.ID}, StorageMirrorSourceRequest{SourceID: ghcr.ID})
+	m.assign(t, m.ai.ID, p.ID, false)
+	m.assign(t, m.ai2.ID, p.ID, false)
+	m.features[m.ai.ID] = []string{AgentFeatureMirrorClient, AgentFeatureMirrorOCIPorts}
+
+	routes := func(serverID string) map[string]AgentMirrorRouteSourceDTO {
+		t.Helper()
+		doc := m.doc(t, serverID)
+		if doc.Mirror == nil || len(doc.Mirror.Sources) != 4 {
+			t.Fatalf("client section of %s = %+v", serverID, doc.Mirror)
+		}
+		out := map[string]AgentMirrorRouteSourceDTO{}
+		for _, r := range doc.Mirror.Sources {
+			out[r.Name] = r
+		}
+		return out
+	}
+	got := routes(m.ai.ID)
+	if r := got["dockerhub"]; r.PortOffset == nil || *r.PortOffset != 0 || !maps.Equal(r.Config, map[string]string{"library_prefix": "true"}) {
+		t.Fatalf("dockerhub route = %+v", r)
+	}
+	if r := got["ghcr"]; r.PortOffset == nil || *r.PortOffset != 1 || r.Config != nil {
+		t.Fatalf("ghcr route = %+v (library_prefix false travels not at all)", r)
+	}
+	if r := got["ubuntu"]; r.PortOffset != nil || !maps.Equal(r.Config, map[string]string{"base_url": "https://archive.ubuntu.com/ubuntu/"}) {
+		t.Fatalf("apt route = %+v", r)
+	}
+	if r := got["pypi"]; r.PortOffset != nil || r.Config != nil {
+		t.Fatalf("pypi route = %+v", r)
+	}
+	raw, _ := json.Marshal(got["dockerhub"])
+	if want := `"config":{"library_prefix":"true"},"port_offset":0}`; !strings.HasSuffix(string(raw), want) {
+		t.Fatalf("dockerhub route JSON = %s, want suffix %s", raw, want)
+	}
+
+	// An agent before mirror_oci_ports gets the Phase 2 shape.
+	doc := m.doc(t, m.ai2.ID)
+	raw, _ = json.Marshal(doc.Mirror)
+	if strings.Contains(string(raw), "port_offset") || strings.Contains(string(raw), `"config"`) {
+		t.Fatalf("client section without mirror_oci_ports = %s", raw)
 	}
 }

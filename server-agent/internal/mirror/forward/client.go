@@ -66,11 +66,11 @@ const (
 	bridgePeersTTL = 2 * time.Second
 	// maxSetupStateBytes bounds the native setup state read.
 	maxSetupStateBytes = 64 << 10
-	// setupStateVersion and setupStateVersionEnv are the state.json
-	// versions mirror-setup writes: 2 when the state records the
-	// /etc/environment block, else 1.
-	setupStateVersion    = 1
-	setupStateVersionEnv = 2
+	// setupStateVersion..setupStateVersionV3 are the state.json versions
+	// mirror-setup writes: 3 when the state records apt, oci or Docker, 2
+	// when it records the /etc/environment block, else 1. All are read.
+	setupStateVersion   = 1
+	setupStateVersionV3 = 3
 	// maxContainerEnvEntryLen bounds one container environment entry, the
 	// gateway's bound: a longer entry (hundreds of extra indexes) leaves the
 	// container environment out of the report.
@@ -81,6 +81,9 @@ const (
 type Options struct {
 	// Port is mirror_client_port, the forwarder's port on every address.
 	Port int
+	// OCIBasePort is mirror_client_oci_base_port: an oci source with a
+	// port offset listens on OCIBasePort+offset.
+	OCIBasePort int
 	// TLS returns the client TLS config verifying a storage listener for
 	// serverName; it is asked once per new connection, so root changes
 	// apply to the next one. nil: the system roots.
@@ -160,6 +163,14 @@ type Client struct {
 	wsl             []*wslState
 	started         bool
 	lo, br          *boundListener
+	// oci are the per-source OCI listeners (oci.go); ociWant the ports the
+	// current document asks for.
+	oci     map[string]*ociBound
+	ociWant []ociWant
+	// aptWant are the document's apt sources and dockerNames its oci
+	// sources with library_prefix, both for the setup status (setupWant).
+	aptWant     []setupApt
+	dockerNames []string
 	// bindFailed holds the addresses whose last bind failed: the first
 	// failure warns, retries log at debug, the recovery at info.
 	bindFailed map[string]bool
@@ -208,11 +219,14 @@ func (c *Client) Apply(doc transfer.Document) {
 	if sec == nil {
 		c.active, c.key, c.containerAccess = false, "", false
 		c.profile, c.pipConf, c.uvToml = clientcfg.Profile{}, nil, nil
+		c.ociWant, c.aptWant, c.dockerNames = nil, nil, nil
 		c.fwd.configure("", nil)
 	} else {
 		c.active, c.key, c.containerAccess = true, sec.ReadKey, sec.ContainerAccess
 		c.profile = profileOf(sec.Sources, c.o.Port)
 		c.pipConf, c.uvToml = clientcfg.PipConf(c.profile), clientcfg.UVToml(c.profile)
+		c.ociWant = ociWanted(sec.Sources, c.o.OCIBasePort, c.o.Port)
+		c.aptWant, c.dockerNames = setupSourcesOf(sec.Sources)
 		c.fwd.configure(sec.ReadKey, sec.Sources)
 	}
 	if fp := c.fingerprintLocked(); c.gen == 0 || fp != c.fingerprint {
@@ -364,7 +378,8 @@ func (c *Client) Caps() *sample.MirrorClientCaps {
 		Listening:       c.lo != nil,
 		ContainerAccess: c.active && c.containerAccess,
 		KeyHeld:         c.active && c.key != "",
-		Sources:         c.fwd.sourceStatus(),
+		Sources:         c.overlayOCIStatusLocked(c.fwd.sourceStatus()),
+		OCIBasePort:     c.o.OCIBasePort,
 	}
 	if c.br != nil {
 		caps.BridgeAddr = c.br.ip.String()
@@ -440,8 +455,46 @@ func (c *storageSource) consider(s transfer.MirrorRouteSource) {
 	}
 }
 
-// setupFlags are the optional mirror-setup flags a current binary supports.
-func setupFlags() []string { return []string{"hf", "no-pypi"} }
+// setupFlags are the optional mirror-setup flags a current binary supports:
+// setupFlagsHF of a binary with the hf flag, then setupFlagsAptOCI of one
+// with the apt, oci and docker flags.
+func setupFlags() []string { return append(setupFlagsHF(), setupFlagsAptOCI()...) }
+
+func setupFlagsHF() []string { return []string{"hf", "no-pypi"} }
+
+func setupFlagsAptOCI() []string { return []string{flagApt, flagOCI, flagDocker} }
+
+// The mirror-setup flags whose parts setupMatches compares only for a
+// target that has them.
+const (
+	flagApt    = "apt"
+	flagOCI    = "oci"
+	flagDocker = "docker"
+)
+
+// typeApt is the apt source type.
+const typeApt = "apt"
+
+// setupSourcesOf are the setup status's view of sources (valid names, first
+// of a name, document order): the apt sources with their upstream
+// (Config["base_url"]) and the names of the oci sources whose images are
+// Docker Hub's (Config["library_prefix"] == "true").
+func setupSourcesOf(sources []transfer.MirrorRouteSource) (apt []setupApt, docker []string) {
+	seen := map[string]bool{}
+	for _, s := range sources {
+		if !clientcfg.ValidSourceName(s.Name) || seen[s.Name] {
+			continue
+		}
+		seen[s.Name] = true
+		switch {
+		case s.Type == typeApt:
+			apt = append(apt, setupApt{Name: s.Name, URL: s.Config["base_url"]})
+		case s.Type == typeOCI && s.Config["library_prefix"] == "true":
+			docker = append(docker, s.Name)
+		}
+	}
+	return apt, docker
+}
 
 // writeNative writes (or, without content, removes) the native pip.conf and
 // uv.toml below Home (set) and returns the native config status.
@@ -523,12 +576,31 @@ type setupState struct {
 	PyPI        string   `json:"pypi"`
 	PyPIExtra   []string `json:"pypi_extra"`
 	HF          string   `json:"hf,omitempty"`
+	// Apt is the --apt record; its requested list is what was set up.
+	Apt *struct {
+		Requested []setupApt `json:"requested"`
+	} `json:"apt"`
+	OCI    []setupOCI `json:"oci"`
+	Docker string     `json:"docker"`
+}
+
+// setupApt is one apt source of a setup: its name and upstream URL.
+type setupApt struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
+// setupOCI is one oci source of a setup: its name and forwarder port.
+type setupOCI struct {
+	Name string `json:"name"`
+	Port int    `json:"port"`
 }
 
 // setupWant is what a current mirror-setup has written for the client's
 // document: the port, and with a mirror section (Known) the profile's pypi
-// primary, its extras in order and container access, the values of the
-// command the portal prints.
+// primary, its extras in order, container access, the apt sources, the oci
+// ports and the Docker Hub source, the values of the command the portal
+// prints.
 type setupWant struct {
 	Port       int
 	Known      bool
@@ -538,22 +610,38 @@ type setupWant struct {
 	// HF is the profile's hf primary; only set for a target whose
 	// mirror-setup supports the hf flag.
 	HF string
+	// Apt, OCI and Docker are only set for a target whose mirror-setup
+	// supports the apt, oci and docker flags: the apt sources in profile
+	// order with their base_url, the oci sources with a valid port
+	// (ociPortsConfiguredLocked: the static rule, bind state ignored), and
+	// the first of those with library_prefix.
+	Apt    []setupApt
+	OCI    []setupOCI
+	Docker string
 }
 
 // setupWantLocked is setupWant for the current state. Called with c.mu
 // held.
 func (c *Client) setupWantLocked() setupWant {
 	w := setupWant{Port: c.o.Port, Known: c.active}
-	if c.active {
-		w.Primary, w.Extras = c.profile.PyPINames()
-		w.HF = c.profile.HF
-		w.Containers = c.containerAccess
+	if !c.active {
+		return w
+	}
+	w.Primary, w.Extras = c.profile.PyPINames()
+	w.HF = c.profile.HF
+	w.Containers = c.containerAccess
+	w.Apt = slices.Clone(c.aptWant)
+	for _, p := range c.ociPortsConfiguredLocked() {
+		w.OCI = append(w.OCI, setupOCI(p))
+		if w.Docker == "" && slices.Contains(c.dockerNames, p.Name) {
+			w.Docker = p.Name
+		}
 	}
 	return w
 }
 
 // setupStatus is a target's setup status from its state file: absent
-// without one (raw nil), unknown when it is not a version 1 or 2 state
+// without one (raw nil), unknown when it is not a version 1..3 state
 // object, outdated when what it recorded no longer matches want
 // (setupMatches), else current.
 func setupStatus(target, binary string, raw []byte, want setupWant, flags []string) sample.MirrorSetupStatus {
@@ -562,34 +650,61 @@ func setupStatus(target, binary string, raw []byte, want setupWant, flags []stri
 		return row
 	}
 	var s setupState
-	if err := json.Unmarshal(raw, &s); err != nil || (s.Version != setupStateVersion && s.Version != setupStateVersionEnv) {
+	if err := json.Unmarshal(raw, &s); err != nil || s.Version < setupStateVersion || s.Version > setupStateVersionV3 {
 		row.State = setupUnknown
 		return row
 	}
 	row.Port, row.SystemTools, row.Containers = s.Port, s.SystemTools, s.Containers
 	row.State = setupCurrent
-	if !setupMatches(s, want) {
+	if !setupMatches(s, want, flags) {
 		row.State = setupOutdated
 	}
 	return row
 }
 
 // setupMatches reports whether a recorded setup still fits the document:
-// the same port; and with a mirror section, the same container access and,
-// when the system tools were set up, the same pypi primary and extras in
-// the same order (the system files name the sources, so a renamed, removed
-// or added source leaves them pointing at the wrong indexes).
-func setupMatches(s setupState, want setupWant) bool {
+// the same port; and with a mirror section, the same container access, the
+// same pypi sources (pypiMatches) and, for a target whose mirror-setup has
+// the flags (flags), the same apt sources (aptMatches) and oci ports and
+// Docker source (ociMatches). An absent recorded list reads as empty.
+func setupMatches(s setupState, want setupWant, flags []string) bool {
 	if s.Port != want.Port {
 		return false
 	}
 	if !want.Known {
 		return true
 	}
-	if s.Containers != want.Containers {
+	return s.Containers == want.Containers && pypiMatches(s, want) && aptMatches(s, want, flags) && ociMatches(s, want, flags)
+}
+
+// pypiMatches: when the system tools were set up, the same pypi primary,
+// extras in the same order and hf source (the system files name the
+// sources, so a renamed, removed or added source leaves them pointing at
+// the wrong indexes).
+func pypiMatches(s setupState, want setupWant) bool {
+	return !s.SystemTools || (s.PyPI == want.Primary && slices.Equal(s.PyPIExtra, want.Extras) && s.HF == want.HF)
+}
+
+// aptMatches: with the apt flag, the same apt sources, name and URL, in the
+// same order.
+func aptMatches(s setupState, want setupWant, flags []string) bool {
+	if !slices.Contains(flags, flagApt) {
+		return true
+	}
+	var recorded []setupApt
+	if s.Apt != nil {
+		recorded = s.Apt.Requested
+	}
+	return slices.Equal(recorded, want.Apt)
+}
+
+// ociMatches: with the oci flag, the same oci sources and ports in the
+// same order; with the docker flag, the same Docker Hub source.
+func ociMatches(s setupState, want setupWant, flags []string) bool {
+	if slices.Contains(flags, flagOCI) && !slices.Equal(s.OCI, want.OCI) {
 		return false
 	}
-	return !s.SystemTools || (s.PyPI == want.Primary && slices.Equal(s.PyPIExtra, want.Extras) && s.HF == want.HF)
+	return !slices.Contains(flags, flagDocker) || s.Docker == want.Docker
 }
 
 // reconcileLocked brings the listeners to the wanted state: the loopback
@@ -608,8 +723,9 @@ func (c *Client) reconcileLocked() {
 			}
 		}
 	}
-	c.lo = c.ensureLocked(c.lo, wantLo, netip.AddrFrom4([4]byte{127, 0, 0, 1}), nil)
-	c.br = c.ensureLocked(c.br, wantBr, bridge.Addr(), c.bridgePeerAllowed(bridge))
+	c.lo = c.ensureLocked(c.lo, wantLo, netip.AddrFrom4([4]byte{127, 0, 0, 1}), nil, c.fwd)
+	c.br = c.ensureLocked(c.br, wantBr, bridge.Addr(), c.bridgePeerAllowed(bridge), c.fwd)
+	c.reconcileOCILocked(c.started && c.active, bridge)
 }
 
 // bridgePeerAllowed accepts a peer of bridge's network or of a local
@@ -646,8 +762,9 @@ func (c *Client) bridgePeers() []netip.Prefix {
 }
 
 // ensureLocked returns cur when it already listens on want, else closes it
-// and binds want (none for ""). allow, when set, filters the peers.
-func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr, allow func(netip.Addr) bool) *boundListener {
+// and binds want (none for ""), served by h. allow, when set, filters the
+// peers.
+func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr, allow func(netip.Addr) bool, h http.Handler) *boundListener {
 	if cur != nil && cur.addr != want {
 		cur.close()
 		cur = nil
@@ -676,7 +793,7 @@ func (c *Client) ensureLocked(cur *boundListener, want string, ip netip.Addr, al
 		ln = &peerFilter{Listener: ln, allow: allow}
 	}
 	b := &boundListener{addr: want, ip: ip, ln: ln, srv: &http.Server{
-		Handler:           c.fwd,
+		Handler:           h,
 		ReadHeaderTimeout: listenerReadHeaderTimeout,
 		IdleTimeout:       listenerIdleTimeout,
 		MaxHeaderBytes:    listenerMaxHeaderBytes,
@@ -723,4 +840,5 @@ func (c *Client) serve(b *boundListener, ln net.Listener) {
 	if c.br == b {
 		c.br = nil
 	}
+	c.dropOCIListenerLocked(b)
 }

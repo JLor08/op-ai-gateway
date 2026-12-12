@@ -199,3 +199,47 @@ func TestValidBase(t *testing.T) {
 		t.Fatalf("test input is %d bytes, want > 512", len(long))
 	}
 }
+
+func TestErrorStatus(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{ErrMissOffline, 404, "mirror.miss_offline"},
+		{ErrHostNotAllowed, 502, "mirror.host_not_allowed"},
+		{&StatusError{Status: 503}, 502, "mirror.upstream_failed"},
+		{store.ErrSpaceExhausted, 507, "mirror.space_exhausted"},
+		{errors.New("disk"), 500, "mirror.io_failed"},
+	} {
+		if st, code := ErrorStatus(tc.err); st != tc.status || code != tc.code {
+			t.Errorf("ErrorStatus(%v) = %d %q, want %d %q", tc.err, st, code, tc.status, tc.code)
+		}
+	}
+}
+
+// TestEnvStoredOnRefetchCache: Held is false on a peer cache that refetches
+// metadata; Stored still reports the local entry.
+func TestEnvStoredOnRefetchCache(t *testing.T) {
+	st, err := store.Open(t.TempDir(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	get := func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		return nil, errors.New("no peer")
+	}
+	env := Env{Source: Source{Name: "src"}, Cache: NewPeerCache(st, get, true)}
+	if _, err := env.PutArtifact("k", []byte("body"), sum([]byte("body")), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := env.Held("k"); ok {
+		t.Fatal("Held true on a refetch cache")
+	}
+	if e, ok := env.Stored("k"); !ok || e.Key != "k" {
+		t.Fatalf("Stored = %+v, %v", e, ok)
+	}
+	if _, ok := env.Stored("other"); ok {
+		t.Fatal("Stored true for a missing key")
+	}
+}

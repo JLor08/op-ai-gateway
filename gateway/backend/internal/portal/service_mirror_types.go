@@ -42,6 +42,10 @@ type MirrorTypeDTO struct {
 	// store artifacts without a published hash.
 	Primary    bool `json:"primary,omitempty"`
 	Unverified bool `json:"unverified,omitempty"`
+	// OwnPort marks a type whose sources are served on a listener of their
+	// own on the client (a registry client addresses a host and port, not a
+	// path prefix): its profile sources get a port offset.
+	OwnPort bool `json:"own_port,omitempty"`
 }
 
 // MirrorCaps is a storage agent's mirror capability block (sample.MirrorCaps).
@@ -81,6 +85,9 @@ type MirrorClientCaps struct {
 	Sources         []MirrorSourceStatus `json:"sources"`
 	Config          []MirrorConfigStatus `json:"config"`
 	Setup           []MirrorSetupStatus  `json:"setup"`
+	// OCIBasePort is the agent's first port of the per-source OCI listeners
+	// (a source's port is this plus its port offset).
+	OCIBasePort int `json:"oci_base_port,omitempty"`
 }
 
 // MirrorSourceStatus is the forwarder's view of one source
@@ -89,6 +96,10 @@ type MirrorSourceStatus struct {
 	Name           string `json:"name"`
 	State          string `json:"state"`
 	ActiveServerID string `json:"active_server_id,omitempty"`
+	// Port is the source's own listener port (an oci source with a usable
+	// one); Code is mirror.port_unavailable while that port cannot serve.
+	Port int    `json:"port,omitempty"`
+	Code string `json:"code,omitempty"`
 }
 
 // MirrorConfigStatus is one target's user-level client config
@@ -115,7 +126,7 @@ type MirrorSetupStatus struct {
 	SystemTools bool   `json:"system_tools"`
 	Containers  bool   `json:"containers"`
 	// Flags are the optional mirror-setup flags the target's binary
-	// supports: "hf", "no-pypi".
+	// supports: "hf", "no-pypi", "apt", "oci", "docker".
 	Flags []string `json:"flags,omitempty"`
 }
 
@@ -200,6 +211,10 @@ type AgentMirrorRouteSourceDTO struct {
 	Primary   bool                     `json:"primary"`
 	Endpoints []AgentMirrorEndpointDTO `json:"endpoints"`
 	Config    map[string]string        `json:"config,omitempty"`
+	// PortOffset, set on a source of an own-port type for an agent that
+	// declares mirror_oci_ports, is its listener's offset from the client's
+	// OCI base port (nil: the source routes on the main port only).
+	PortOffset *int `json:"port_offset,omitempty"`
 }
 
 // AgentMirrorPrefillRunDTO is one prefill run a storage server resolves.
@@ -384,9 +399,14 @@ type MirrorProfileSourceDTO struct {
 	Name     string `json:"name"`
 	Type     string `json:"type"`
 	Primary  bool   `json:"primary"`
+	// PortOffset is the gateway-assigned offset of the source's own
+	// listener on the profile's AI servers (a source of an own-port type);
+	// absent for any other source.
+	PortOffset *int `json:"port_offset,omitempty"`
 }
 
-// MirrorProfileSourceRequest is one source of a profile request.
+// MirrorProfileSourceRequest is one source of a profile request. It carries
+// no port offset: the gateway assigns those (assignMirrorPortOffsets).
 type MirrorProfileSourceRequest struct {
 	SourceID string `json:"source_id"`
 	Primary  bool   `json:"primary"`
@@ -479,9 +499,25 @@ type StorageMirrorRequest struct {
 }
 
 // MirrorSetupCommandDTO is the one-time system setup command of one target.
+// AptToggles is true when the command carries --apt (the portal offers
+// --exclusive and --apt-ignore-valid-until for it), DockerRestart when it
+// carries --docker (the Docker daemon needs a restart to use the mirror).
 type MirrorSetupCommandDTO struct {
-	Target  string `json:"target"`
-	Command string `json:"command"`
+	Target        string `json:"target"`
+	Command       string `json:"command"`
+	AptToggles    bool   `json:"apt_toggles"`
+	DockerRestart bool   `json:"docker_restart"`
+}
+
+// MirrorOCIRouteDTO is one oci source of an AI server's profile as its
+// clients reach it: the forwarder port on the server (0 while the agent
+// binds none for it), the upstream registry (the source's base_url host) and
+// whether it is Docker Hub's source (library_prefix).
+type MirrorOCIRouteDTO struct {
+	Source    string `json:"source"`
+	Port      int    `json:"port"`
+	Registry  string `json:"registry"`
+	DockerHub bool   `json:"docker_hub"`
 }
 
 // ServerMirrorDTO is an AI server's mirror: its profile (nil: none), container
@@ -489,8 +525,9 @@ type MirrorSetupCommandDTO struct {
 // mirror_client, the agent's client report (nil until one), the setup
 // commands (only while a profile is assigned), the names of the profile's
 // sources the server has no network path to (the document routes them with
-// endpoints: []; the portal shows mirror.no_network_path). The environment
-// containers pass is the agent's own (Client.ContainerEnv).
+// endpoints: []; the portal shows mirror.no_network_path) and the oci
+// routes (the profile's oci sources with their ports; empty without). The
+// environment containers pass is the agent's own (Client.ContainerEnv).
 type ServerMirrorDTO struct {
 	ServerID        string                  `json:"server_id"`
 	ProfileID       *string                 `json:"profile_id"`
@@ -501,6 +538,7 @@ type ServerMirrorDTO struct {
 	Client          *MirrorClientCaps       `json:"client"`
 	SetupCommands   []MirrorSetupCommandDTO `json:"setup_commands"`
 	NoNetworkPath   []string                `json:"no_network_path"`
+	OCIRoutes       []MirrorOCIRouteDTO     `json:"oci_routes"`
 }
 
 // ServerMirrorRequest assigns a profile (nil or "": none, which removes the

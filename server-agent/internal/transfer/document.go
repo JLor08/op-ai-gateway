@@ -145,6 +145,10 @@ type MirrorRouteSource struct {
 	Primary   bool              `json:"primary"`
 	Endpoints []MirrorEndpoint  `json:"endpoints"`
 	Config    map[string]string `json:"config,omitempty"`
+	// PortOffset, set on an oci source, is its listener's offset from the
+	// client's mirror_client_oci_base_port (nil: the source routes on the
+	// main port only).
+	PortOffset *int `json:"port_offset,omitempty"`
 }
 
 // MirrorPrefillRun is one prefill run this server resolves: the profile's

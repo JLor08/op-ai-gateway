@@ -87,12 +87,14 @@ lists have no flag form (env, comma-separated, or the file), and
 | `OP_AGENT_STORAGE_HF_ENDPOINT` | — (file/env only) | `storage_hf_endpoint` | `https://huggingface.co` | Hugging Face base URL for storage downloads; must be an absolute http(s) URL without credentials, query or fragment. File or environment only, no flag form. |
 | `OP_AGENT_STORAGE_MAX_CONCURRENT_TRANSFERS` | — (file/env only) | `storage_max_concurrent_transfers` | `2` | Maximum parallel storage transfers, 1..16: the Hugging Face imports and served copies the gateway runs at the storage source and, on a copy target, the copies the installer pulls at once (the agent reports it in its `storage` and `install` blocks, the gateway queues the rest); absent means `2`, an explicit `0` is refused. File or environment only, no flag form. |
 | `OP_AGENT_STORAGE_MAX_TRANSFER_MBPS` | — (file/env only) | `storage_max_transfer_mbps` | `0` | Aggregate rate cap in Mbit/s for the package copies this storage server **serves** (one token bucket for all of them; uploads and Hugging Face imports are not limited); `0` is unlimited, negative is refused. The endpoint, token-variable name and rate are validated whether or not a storage directory is set; the port and concurrency ranges are enforced once a storage directory is set or the value is set explicitly. File or environment only, no flag form. |
-| `OP_AGENT_MIRROR_DIR` | — (file/env only) | `mirror_dir` | — (empty) | Absolute store directory of the storage mirror, which serves package indexes, Hugging Face repositories and plain file downloads (the `pypi`, `huggingface` and `files` source types) to AI servers for offline installs. Setting it makes this storage server a mirror server (it declares `mirror_serve` and `mirror_cache_list`); empty means it serves no mirror. Needs `storage_binaries_dir` or `storage_models_dir` (a startup error otherwise), must be an absolute path, and must not be the same directory as a storage or install directory or nested with one (compared after cleaning, case-insensitively on Windows and macOS). Its volume is reported in the disk telemetry as kind `storage_mirror`. File or environment only, no flag form. |
+| `OP_AGENT_MIRROR_DIR` | — (file/env only) | `mirror_dir` | — (empty) | Absolute store directory of the storage mirror, which serves package indexes, Hugging Face repositories, plain file downloads, apt archives and OCI registries (the `pypi`, `huggingface`, `files`, `apt` and `oci` source types) to AI servers for offline installs. Setting it makes this storage server a mirror server (it declares `mirror_serve` and `mirror_cache_list`); empty means it serves no mirror. Needs `storage_binaries_dir` or `storage_models_dir` (a startup error otherwise), must be an absolute path, and must not be the same directory as a storage or install directory or nested with one (compared after cleaning, case-insensitively on Windows and macOS). Its volume is reported in the disk telemetry as kind `storage_mirror`. File or environment only, no flag form. |
 | `OP_AGENT_MIRROR_ALLOW_INTERNET` | — (file/env only) | `mirror_allow_internet` | `false` | The local hard switch for the mirror's upstream fetches: the mirror goes online only while this **and** the gateway's internet setting for the server are on. Off, it serves only what its store already holds and answers a miss with a `404` marked `X-OP-Mirror: miss-offline` (for every source type: pypi, huggingface and files), so a client can tell an offline miss from an upstream "not found", which keeps the source's own `404`. Operator-only: the gateway can never turn it on. File or environment only, no flag form. |
 | `OP_AGENT_MIRROR_MAX_BYTES` | — (file/env only) | `mirror_max_bytes` | `0` | Local size cap of the mirror store in bytes; the smaller of it and the gateway's retention cap applies. `0` means no local cap, negative is refused. File or environment only, no flag form. |
 | `OP_AGENT_MIRROR_TOOL_UV` | — (file/env only) | `mirror_tool_uv` | — (empty) | Absolute path of the `uv` binary that resolves pypi prefill lists; empty means none, and pypi prefill entries then fail. A relative path fails startup. File or environment only, no flag form. |
-| `OP_AGENT_MIRROR_CLIENT` | — (file/env only) | `mirror_client` | `false` | Local opt-in for the mirror client on an AI server: a forwarder on `127.0.0.1:<mirror_client_port>` that routes pip, uv, Hugging Face and plain file downloads (`OP_MIRROR_FILES_URL`) to the storage servers' mirror, and the client config generated for it (the agent declares `mirror_client`). Off means neither, and the agent removes the pip and uv files an earlier client wrote (only those that still carry its marker line, natively and in running WSL distros). File or environment only, no flag form. |
+| `OP_AGENT_MIRROR_TOOL_APT_GET` | — (file/env only) | `mirror_tool_apt_get` | — (empty) | Absolute path of the `apt-get` binary that resolves apt prefill lists, in a private configuration of its own against the run's internal endpoint; it counts only on a Debian-family host. Empty means none, and apt prefill entries then fail. A relative path fails startup. File or environment only, no flag form. |
+| `OP_AGENT_MIRROR_CLIENT` | — (file/env only) | `mirror_client` | `false` | Local opt-in for the mirror client on an AI server: a forwarder on `127.0.0.1:<mirror_client_port>` that routes pip, uv, Hugging Face and plain file downloads (`OP_MIRROR_FILES_URL`) and apt to the storage servers' mirror, one listener per oci source (`mirror_client_oci_base_port`), and the client config generated for it (the agent declares `mirror_client` and `mirror_oci_ports`). Off means neither, and the agent removes the pip and uv files an earlier client wrote (only those that still carry its marker line, natively and in running WSL distros). File or environment only, no flag form. |
 | `OP_AGENT_MIRROR_CLIENT_PORT` | — (file/env only) | `mirror_client_port` | `7480` | Port of the mirror client's forwarder, which listens on loopback and, with container access, also on the docker0 bridge; `1024`..`65535`, absent means `7480`, anything else (an explicit `0` included) fails startup. File or environment only, no flag form. |
+| `OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT` | — (file/env only) | `mirror_client_oci_base_port` | `7481` | First port of the per-source OCI listeners: an oci source with a port offset listens on `127.0.0.1:<base + offset>` (and the docker0 bridge with container access) as a registry mirror; `1024`..`65535`, absent means `7481`, anything else (an explicit `0` included) fails startup. A source whose port is unusable (outside the range, the forwarder's own port or another source's, or already bound) is reported down with `mirror.port_unavailable` instead. File or environment only, no flag form. |
 | `OP_AGENT_AGENT_KEY` | — (file/env only) | `agent_key` | — (empty) | A local secret, exactly 64 hex characters (32 bytes), from which the agent derives per-purpose subkeys (HKDF-SHA256). It never leaves the host: it is not sent to the gateway, logged or placed in a URL. Generated into every config the portal produces. A malformed value fails startup; empty disables the features that need it. No flag form, since a command-line secret shows in `ps`. |
 | `OP_AGENT_WSL_RAM_RESERVE_MB` | — (env only) | — (env only) | `1024` | RAM (MB) held back from the WSL2 VM's pool that WSL specs are admitted against. `0` is a real value; a negative or malformed value falls back to the default. Operator-only. |
 | `OP_AGENT_RUNTIME_CACHE` | `-runtime-cache` | `runtime_cache` | `server-agent-runtime.cache.json` next to the binary | Where the last known-good runtime-config document is cached, so the agent can start (and keep) model processes before its first successful gateway contact. A relative config-file value is resolved beside that config file. |
@@ -1406,14 +1408,16 @@ containers and macOS guests are out of scope.
 
 On a Linux AI server with the storage mirror client (`mirror_client` on), the agent writes only
 the user-level pip and uv files of its own account. To point the **system-wide** `pip`, `uv` and
-Hugging Face tools at the local forwarder, an operator runs the `mirror-setup` subcommand once,
-as root. The portal shows the exact command on the AI server's mirror section (per native target
-and per WSL distro, with the binary path the agent reports and only the flags that binary
-supports), for example:
+Hugging Face tools, **apt** and the **Docker daemon** at the local forwarder, an operator runs the
+`mirror-setup` subcommand once, as root. The portal shows the exact command on the AI server's
+mirror section (per native target and per WSL distro, with the binary path the agent reports and
+only the flags that binary supports), for example:
 
 ```
 sudo /opt/op-ai/server-agent mirror-setup --port 7480 --system-tools --pypi pypi --pypi-extra pytorch-cu128 --hf hf
 sudo /opt/op-ai/server-agent mirror-setup --port 7480 --system-tools --no-pypi --hf hf
+sudo /opt/op-ai/server-agent mirror-setup --port 7480 --apt 'ubuntu=https://archive.ubuntu.com/ubuntu/,ubuntu-security=https://security.ubuntu.com/ubuntu/' --exclusive
+sudo /opt/op-ai/server-agent mirror-setup --port 7480 --oci 'dockerhub=7481,ghcr=7482' --docker dockerhub --containers
 ```
 
 It runs on Linux only, refuses to run without root, and never contacts the network.
@@ -1426,20 +1430,25 @@ It runs on Linux only, refuses to run without root, and never contacts the netwo
 | `--pypi-extra A,B` | The profile's extra pypi sources, in profile order |
 | `--no-pypi` | Set up no pypi source (no `pip.conf`, no `uv.toml`), for a profile without one; cannot be combined with `--pypi` or `--pypi-extra` |
 | `--hf NAME` | The profile's Hugging Face source: with `--system-tools`, a marked block in `/etc/environment` setting `HF_ENDPOINT=http://127.0.0.1:<port>/<NAME>` and `HF_HUB_DISABLE_XET=1` |
-| `--containers` | Record container access; needs a `docker0` interface ("docker0 not found; is Docker installed?") |
+| `--apt NAME=URL[,NAME=URL]` | The profile's apt sources, each with the upstream URL its host entries name (`http` or `https` with a host, no credentials); repeatable, at most 16. Every matching host apt entry gets a mirror twin in `/etc/apt/sources.list.d/op-ai-mirror.sources` |
+| `--exclusive` | With `--apt`: disable the matched host entries in place (restored by `--remove`) |
+| `--apt-ignore-valid-until` | With `--apt`: add `Check-Valid-Until: no` to the twins, so apt keeps accepting a signed release after its validity while the mirror is offline (weakens apt's protection against stale lists; your choice) |
+| `--oci NAME=PORT[,NAME=PORT]` | The profile's oci sources, each with its forwarder port (`mirror_client_oci_base_port` plus the source's offset; `1024`..`65535`, distinct, not `--port`); repeatable, at most 16. Recorded for the setup status |
+| `--docker NAME` | The `--oci` source that is Docker Hub's: `http://127.0.0.1:<its port>` is prepended to `registry-mirrors` in `/etc/docker/daemon.json` |
+| `--containers` | Record container access; needs a `docker0` interface ("docker0 not found; is Docker installed?"). With `--oci`, every OCI port on docker0's IPv4 address goes into `insecure-registries` in `daemon.json` |
 | `--remove` | Undo the recorded setup; takes no other flag |
 
-`--apt`, `--oci`, `--docker`, `--exclusive` and `--apt-ignore-valid-until` belong to later
-mirror phases and exit with "--X is not supported by this agent version". A usage error exits
-2, any other failure 1.
+A usage error exits 2, any other failure 1.
 
 What it guarantees:
 
 - **State and journal.** The setup is recorded in `/etc/op-ai-mirror/state.json` (mode 0644, in
-  a 0755 directory): the port and flags, each file it wrote with its backup, and the directories
-  it created. Each change is recorded **before** it is made, and every run first restores what
-  the previous run recorded, so a rerun with other flags, or after an interruption, never stacks
-  changes.
+  a 0755 directory): the port and flags, the sources, each file it wrote or edited with its
+  backup, the `daemon.json` entries it added, and the directories it created. Each change is
+  recorded **before** it is made, and every run first restores what the previous run recorded, so
+  a rerun with other flags, or after an interruption, never stacks changes. A state that records
+  apt, OCI ports or Docker is version 3; an older agent refuses it instead of restoring part of
+  it.
 - **Backups.** A file the operator owns (or a link) at a target path is moved to
   `/etc/op-ai-mirror/backup/` (mode 0700) before the managed file is written; while an earlier
   backup is kept, a new one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves
@@ -1447,26 +1456,55 @@ What it guarantees:
 - **Ownership.** Every file it writes starts with the line
   `# Managed by op-ai-server-agent (mirror). Remove this line to take ownership.` Remove that
   line and the file is yours: neither a rerun nor `--remove` changes it.
-- **Directories.** A directory it creates (`/etc/uv`) is made 0755 regardless of the umask, and a
-  parent directory other users cannot search is reported as a warning. A symlinked `/etc/uv`
-  that points to a directory is followed; links are refused only inside `/etc/op-ai-mirror`.
+- **Directories.** A directory it creates (`/etc/uv`, `/etc/apt/sources.list.d`) is made 0755
+  regardless of the umask, and a parent directory other users cannot search is reported as a
+  warning. A symlinked `/etc/uv` that points to a directory is followed; links are refused only
+  inside `/etc/op-ai-mirror`.
 - **`/etc/environment`.** With `--hf` the block between `# BEGIN op-ai-server-agent mirror` and
   `# END op-ai-server-agent mirror` is appended and every other line kept byte for byte. The file
   is left alone, with a warning, when it is a symlink or not a regular file, when one marker line
   is missing, or when you set `HF_ENDPOINT` or `HF_HUB_DISABLE_XET` yourself. The change is
   recorded before a copy of the file is kept in the backup directory, and the file is replaced
   atomically with its mode, owner and group.
+- **apt.** The host entries come from `/etc/apt/sources.list` and the `.list` and `.sources` files
+  apt reads in `/etc/apt/sources.list.d`. An entry (a one-line `deb` line or a deb822 stanza with
+  `Types: deb`) matches an `--apt` source when one of its URIs names the same host and path as the
+  source's URL (the scheme, a default port and a trailing `/` do not count). Each match gets a twin
+  stanza `Types: deb`, `URIs: http://127.0.0.1:<port>/<NAME>/` with the original's suites,
+  components, `Signed-By`, `Architectures` and `Trusted`. A source without a match is reported and
+  skipped. Run `apt-get update` afterwards. With `--exclusive` a matched one-line entry is
+  prefixed `# op-ai-server-agent mirror disabled: `, and a matched deb822 stanza gets
+  `# op-ai-server-agent mirror: disabled by mirror-setup --exclusive` and `Enabled: no` appended,
+  but only when every URI of the stanza is mirrored and it has no `Enabled` field of its own
+  (otherwise it stays enabled, with a warning). An edited file is copied to the backup directory
+  first and replaced atomically with its mode and owner; a symlinked file is never edited.
+  `--remove` takes out exactly those markers.
+- **Docker.** `daemon.json` gets only the entries the flags ask for: the mirror prepended to
+  `registry-mirrors` (your own entries stay after it) and the docker0 addresses appended to
+  `insecure-registries`; an entry already there is not added again, every other key is kept, and
+  only what was added is recorded and later removed. The file is left alone, with a warning, when
+  `/etc/docker` is missing or `daemon.json` is a link, not a regular file, larger than 1 MiB, not
+  a JSON object, or has one of the two keys as anything but an array of strings. A rerun that
+  asks for the same entries leaves the file as it is. **`mirror-setup` never restarts Docker.**
+  When it changed `daemon.json` it prints "docker: restart the Docker daemon to use the mirror (for
+  example systemctl restart docker)" (after `--remove`: "to stop using the mirror"); restarting
+  Docker stops the running containers. Docker uses `registry-mirrors` for Docker Hub only: pull
+  other registries' images as `127.0.0.1:<port>/<image>` (the portal shows the rewritten
+  references).
 - **`--remove`** restores every backup to its path, keeps a file you took over (together with
   its backup), removes a directory only if it created it and it is still an empty real directory
   (never your link or file that replaced it), deletes exactly the `/etc/environment` block (with
-  the final newline it added, and the file when it created it and nothing else is left), and then
+  the final newline it added, and the file when it created it and nothing else is left), takes the
+  `--exclusive` markers out of the apt files and the added entries out of `daemon.json`, and then
   removes the state file.
 
 The agent reads the state file (in a WSL distro through the install helper) and reports the
 setup as `absent`, `current`, `outdated` or `unknown` in the portal, together with the optional
-flags the binary supports (`hf`, `no-pypi`; in a WSL distro only when its helper lists
-`mirror_env_hf`). A changed pypi primary, extras or Hugging Face source makes a system-tools
-setup `outdated`. See
+flags the binary supports (`hf`, `no-pypi`, `apt`, `oci`, `docker`; in a WSL distro `hf` and
+`no-pypi` only when its helper lists `mirror_env_hf`, and `apt`, `oci` and `docker` only when it
+lists `mirror_setup_apt_oci`). A changed pypi primary, extras or Hugging Face source makes a
+system-tools setup `outdated`, and so do changed apt sources (names or URLs), OCI ports or Docker
+Hub source for a target whose binary supports those flags. See
 [Storage Mirror §8](../docs/architecture/cross-cutting/storage-mirror.md#8-system-setup-mirror-setup).
 
 ## Privileged helper (Linux)

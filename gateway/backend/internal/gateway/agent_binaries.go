@@ -780,6 +780,12 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // pypi prefill entries fail until it is set.
   "mirror_tool_uv": "",
 
+  // Absolute path of the apt-get binary apt prefill runs; it counts only on
+  // a Debian-family storage server. File or environment only
+  // (OP_AGENT_MIRROR_TOOL_APT_GET), no flag. Empty (the default) means none:
+  // apt prefill entries fail until it is set.
+  "mirror_tool_apt_get": "",
+
   // Run the mirror client: a local forwarder that routes pip and uv to the
   // storage servers' mirror. File or environment only
   // (OP_AGENT_MIRROR_CLIENT), no flag. false (the default) means no
@@ -791,6 +797,15 @@ func buildAgentConfigJSON(material agentConfigMaterial, token, agentKey string) 
   // only (OP_AGENT_MIRROR_CLIENT_PORT), no flag. Default 7480 when absent;
   // valid 1024..65535 (anything else, an explicit 0 included, is refused).
   "mirror_client_port": 7480,
+
+  // First port of the mirror client's per-source OCI listeners: an oci source
+  // with a port offset listens on 127.0.0.1 (and, with container access, the
+  // docker0 bridge) at this port plus its offset, as a registry mirror for
+  // docker. File or environment only (OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT),
+  // no flag. Default 7481 when absent; valid 1024..65535 (anything else, an
+  // explicit 0 included, is refused). A source whose port equals
+  // mirror_client_port is reported down, not refused.
+  "mirror_client_oci_base_port": 7481,
 
   // Skip TLS certificate verification. Self-signed dev gateways only. Default false.
   "tls_insecure": false,

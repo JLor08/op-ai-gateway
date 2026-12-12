@@ -156,6 +156,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'mirror.source_unknown': 'errorMirrorSourceUnknown',
   'mirror.upstream_failed': 'errorMirrorUpstreamFailed',
   'mirror.no_network_path': 'errorMirrorNoNetworkPath',
+  'mirror.port_unavailable': 'errorMirrorPortUnavailable',
   'mirror.bad_request': 'errorMirrorBadRequest',
   'mirror.method_not_allowed': 'errorMirrorMethodNotAllowed',
   'mirror.host_not_allowed': 'errorMirrorHostNotAllowed',

@@ -1461,3 +1461,143 @@ func TestPrefillJoinerMarksFlightOrigin(t *testing.T) {
 func metaEnv(c *Cache, src Source) Env {
 	return Env{Source: src, Cache: c, Origin: store.OriginOnDemand}
 }
+
+func TestCacheGetIsUncached(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, "body"), nil })
+	for range 2 {
+		resp, err := e.cache.Get(context.Background(), testSource(), "https://hub.example/simple/x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	if n := len(e.ft.requests()); n != 2 {
+		t.Fatalf("upstream requests = %d, want 2", n)
+	}
+	if got, _, matched := e.st.List("pypi", "", "", 10); len(got) != 0 || matched != 0 {
+		t.Fatalf("store holds %d entries, want none", matched)
+	}
+}
+
+func TestCacheGetOnPeerCache(t *testing.T) {
+	calls := 0
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	c := NewPeerCache(st, func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		calls++
+		return nil, errors.New("unexpected")
+	}, false)
+	_, err = c.Get(context.Background(), testSource(), "https://hub.example/x", nil)
+	if !errors.Is(err, ErrNoUpstream) || calls != 0 {
+		t.Fatalf("err = %v, peer calls = %d; want ErrNoUpstream and 0", err, calls)
+	}
+}
+
+func TestPutArtifact(t *testing.T) {
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 404, ""), nil })
+	env := Env{Source: testSource(), Cache: e.cache, Origin: store.OriginPrefill}
+	body := []byte("manifest")
+	ent, err := env.PutArtifact("k/manifest", body, sum(body), map[string]string{MetaContentType: "application/json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ent.Kind != store.KindArtifact || ent.Meta["content-type"] != "application/json" || ent.Origin != store.OriginPrefill {
+		t.Fatalf("entry = %+v", ent)
+	}
+	if _, err := env.PutArtifact("k/bad", body, sum([]byte("other")), nil); !errors.Is(err, store.ErrIntegrity) {
+		t.Fatalf("wrong hash: err = %v, want ErrIntegrity", err)
+	}
+	if _, ok := e.st.Lookup("pypi", "k/bad"); ok {
+		t.Fatal("a mismatching put stored an entry")
+	}
+	for _, bad := range []string{"", "abc", strings.Repeat("z", 64)} {
+		if _, err := env.PutArtifact("k/nohash", body, bad, nil); !errors.Is(err, ErrIntegrityUnknown) {
+			t.Fatalf("hash %q: err = %v, want ErrIntegrityUnknown", bad, err)
+		}
+	}
+	if _, ok := e.st.Lookup("pypi", "k/nohash"); ok {
+		t.Fatal("an unverifiable put stored an entry")
+	}
+	up, err := env.PutArtifact("k/upper", body, strings.ToUpper(sum(body)), nil)
+	if err != nil || up.SHA256 != sum(body) {
+		t.Fatalf("upper-case hash: %+v, %v", up, err)
+	}
+	other := []byte("other bytes")
+	again, err := env.PutArtifact("k/manifest", other, sum(other), nil)
+	if err != nil || again.SHA256 != sum(body) {
+		t.Fatalf("second put = %+v, %v; want the first entry", again, err)
+	}
+}
+
+func TestPeerCache401CarriesNoChallenge(t *testing.T) {
+	st, err := store.Open(t.TempDir(), store.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	c := NewPeerCache(st, func(context.Context, Source, string, http.Header) (*http.Response, error) {
+		return respond(nil, 401, "", "WWW-Authenticate", `Bearer realm="x"`), nil
+	}, false)
+	_, err = c.Artifact(context.Background(), testSource(), "k", "https://hub.example/x", sum([]byte("a")), store.OriginOnDemand)
+	var se *StatusError
+	if !errors.As(err, &se) || se.Status != 401 || se.Challenge != "" {
+		t.Fatalf("err = %v (%+v), want a 401 StatusError without Challenge", err, se)
+	}
+}
+
+// TestArtifactMaxSize: a body over Check.MaxSize -- by Content-Length or,
+// without one, by the bytes that arrive -- fails with ErrUpstream and is not
+// stored; a body within the bound is stored; a negative bound is refused.
+func TestArtifactMaxSize(t *testing.T) {
+	body := strings.Repeat("x", 100)
+	for name, length := range map[string]int64{"content-length": int64(len(body)), "unknown length": -1} {
+		t.Run(name, func(t *testing.T) {
+			e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) {
+				resp := respond(r, 200, body)
+				resp.ContentLength = length
+				return resp, nil
+			})
+			get := func(key string, limit int64) ([]byte, error) {
+				s, err := e.cache.ArtifactChecked(context.Background(), testSource(), key, fileURL, Check{SHA256: sum([]byte(body)), MaxSize: limit}, store.OriginOnDemand)
+				return readAll(t, s, err)
+			}
+			if _, err := get("big", 99); !errors.Is(err, ErrUpstream) {
+				t.Fatalf("over the bound: err = %v, want ErrUpstream", err)
+			}
+			if _, ok := e.st.Lookup("pypi", "big"); ok {
+				t.Fatal("a body over the bound was stored")
+			}
+			if got, err := get("fits", 100); err != nil || string(got) != body {
+				t.Fatalf("within the bound: %q, %v", got, err)
+			}
+			if _, ok := e.st.Lookup("pypi", "fits"); !ok {
+				t.Fatal("a body within the bound was not stored")
+			}
+		})
+	}
+	e := newCacheEnv(t, func(r *http.Request) (*http.Response, error) { return respond(r, 200, body), nil })
+	if _, err := e.cache.ArtifactChecked(context.Background(), testSource(), "k", fileURL, Check{SHA256: sum([]byte(body)), MaxSize: -1}, store.OriginOnDemand); !errors.Is(err, ErrIntegrityUnknown) {
+		t.Fatalf("negative bound: err = %v", err)
+	}
+}
+
+// TestResponseError: the base host's 401 keeps its challenge; a redirect
+// host's answer is OffBase and keeps none.
+func TestResponseError(t *testing.T) {
+	src := testSource()
+	mk := func(rawURL string) *http.Response {
+		req := httptest.NewRequest(http.MethodGet, rawURL, http.NoBody)
+		return respond(req, http.StatusUnauthorized, "", "WWW-Authenticate", "Bearer realm=\"https://hub.example/token\"\x01")
+	}
+	se := ResponseError(src, mk("https://HUB.example:443/simple/x/"))
+	if se.Status != 401 || se.OffBase || se.Challenge != `Bearer realm="https://hub.example/token"` {
+		t.Fatalf("base host: %+v", se)
+	}
+	se = ResponseError(src, mk("https://cdn.hub.example/x"))
+	if !se.OffBase || se.Challenge != "" {
+		t.Fatalf("redirect host: %+v", se)
+	}
+}

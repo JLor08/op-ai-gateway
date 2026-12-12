@@ -384,3 +384,153 @@ func TestStatusErrorHeaderSanitized(t *testing.T) {
 		t.Errorf("a value without printable bytes was kept: %v", empty.Header)
 	}
 }
+
+func TestUpstreamHeadersOnlyToBaseHost(t *testing.T) {
+	ft := &fakeTransport{h: func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "hub.example" {
+			return redirectTo(r, "https://files.example/blob"), nil
+		}
+		return respond(r, 200, "ok"), nil
+	}}
+	f := newTestFetcher(ft, true, nil)
+	src := testSource()
+	calls := 0
+	src.UpstreamHeaders = func(h http.Header) {
+		calls++
+		h.Set("Accept", "a/b")
+		h.Set("Authorization", "Bearer t1")
+	}
+	resp, err := f.Get(context.Background(), src, "https://hub.example/simple/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	reqs := ft.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("requests = %d, want 2", len(reqs))
+	}
+	if reqs[0].Header.Get("Accept") != "a/b" || reqs[0].Header.Get("Authorization") != "Bearer t1" {
+		t.Fatalf("base request headers = %v", reqs[0].Header)
+	}
+	if reqs[1].Header.Get("Accept") != "a/b" || reqs[1].Header.Get("Authorization") != "" {
+		t.Fatalf("redirect request headers = %v", reqs[1].Header)
+	}
+	if calls != 1 {
+		t.Fatalf("hook calls = %d, want 1", calls)
+	}
+}
+
+func TestCredentialBasicScheme(t *testing.T) {
+	ft := &fakeTransport{h: func(r *http.Request) (*http.Response, error) { return respond(r, 200, "ok"), nil }}
+	var logs strings.Builder
+	env := map[string]string{"OP_MIRROR_CRED_X": "u:p"}
+	f := NewFetcher(FetcherOptions{
+		Internet: func() bool { return true }, Transport: ft,
+		Getenv: func(k string) string { return env[k] },
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	src := testSource()
+	src.CredentialEnv, src.CredentialScheme = "OP_MIRROR_CRED_X", CredentialBasic
+	get := func() {
+		resp, err := f.Get(context.Background(), src, "https://hub.example/simple/x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	get()
+	if got := ft.requests()[0].Header.Get("Authorization"); got != "Basic dTpw" {
+		t.Fatalf("Authorization = %q, want Basic dTpw", got)
+	}
+	env["OP_MIRROR_CRED_X"] = "nocolon"
+	get()
+	get()
+	reqs := ft.requests()
+	for _, r := range reqs[1:] {
+		if r.Header.Get("Authorization") != "" {
+			t.Fatalf("a value without a colon sent %q", r.Header.Get("Authorization"))
+		}
+	}
+	if n := strings.Count(logs.String(), "level=WARN"); n != 1 {
+		t.Fatalf("warnings = %d, want 1: %s", n, logs.String())
+	}
+	if strings.Contains(logs.String(), "nocolon") {
+		t.Fatal("the credential value was logged")
+	}
+}
+
+func TestStatusErrorChallenge(t *testing.T) {
+	const ch = `Bearer realm="https://auth.example/token",service="s"`
+	long := strings.Repeat("a", 2000)
+	ft := &fakeTransport{h: func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/plain":
+			return respond(r, 401, "", "WWW-Authenticate", ch), nil
+		case "/long":
+			return respond(r, 401, "", "WWW-Authenticate", long), nil
+		case "/off":
+			if r.URL.Host == "hub.example" {
+				return redirectTo(r, "https://files.example/off"), nil
+			}
+			return respond(r, 401, "", "WWW-Authenticate", ch), nil
+		}
+		return respond(r, 404, ""), nil
+	}}
+	f := newTestFetcher(ft, true, nil)
+	src := testSource()
+	statusOf := func(path string) *StatusError {
+		t.Helper()
+		resp, err := f.Get(context.Background(), src, "https://hub.example"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return (&Cache{}).statusError(src, resp)
+	}
+	if got := statusOf("/plain").Challenge; got != ch {
+		t.Fatalf("Challenge = %q, want %q", got, ch)
+	}
+	if got := statusOf("/off").Challenge; got != "" {
+		t.Fatalf("redirect-host 401 Challenge = %q, want empty", got)
+	}
+	if got := statusOf("/long").Challenge; got != long[:1024] {
+		t.Fatalf("long Challenge has %d bytes, want 1024", len(got))
+	}
+}
+
+func TestUpstreamHeadersOnRedirectBackToBase(t *testing.T) {
+	hop := 0
+	ft := &fakeTransport{h: func(r *http.Request) (*http.Response, error) {
+		hop++
+		switch hop {
+		case 1:
+			return redirectTo(r, "https://files.example/mid"), nil
+		case 2:
+			return redirectTo(r, "https://hub.example/back"), nil
+		}
+		return respond(r, 200, "ok"), nil
+	}}
+	f := newTestFetcher(ft, true, nil)
+	src := testSource()
+	n := 0
+	src.UpstreamHeaders = func(h http.Header) {
+		n++
+		h.Set("X-Hop", strings.Repeat("b", n))
+		h.Set("Authorization", "Bearer t")
+	}
+	resp, err := f.Get(context.Background(), src, "https://hub.example/start", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	reqs := ft.requests()
+	if len(reqs) != 3 || n != 2 {
+		t.Fatalf("requests = %d, hook calls = %d; want 3 and 2", len(reqs), n)
+	}
+	if reqs[1].Header.Get("Authorization") != "" {
+		t.Fatal("the foreign hop carried Authorization")
+	}
+	if reqs[2].Header.Get("Authorization") != "Bearer t" || reqs[2].Header.Get("X-Hop") != "bb" {
+		t.Fatalf("back-to-base hop headers = %v", reqs[2].Header)
+	}
+}

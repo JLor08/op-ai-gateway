@@ -310,6 +310,15 @@ reports success on a broken corpus is worse than no checker.
   times slower, and that pushed one test after another past vitest's 5 s
   default (#175). A new test there needs no timeout of its own; the file's
   budget covers it.
+- **Real apt-get prefill (opt-in, not in CI)**: `TestRealAptPrefill`
+  (`server-agent/internal/mirror/serve/apt_real_test.go`, Linux only) runs the
+  apt prefill path with the system `apt-get` as a **non-root** user against the
+  real Debian archive and skips unless `OP_TEST_REAL_APT=1` is set and
+  `apt-get` exists ([Storage Mirror §9](storage-mirror.md#9-prefill)). Run it
+  in the `golang` image (Debian, ships `apt-get`) as a created user with a
+  writable `HOME` and `GOCACHE`, the module cache mounted and network access;
+  run it after any change to the apt prefill's tree, `apt.conf` or `apt-get`
+  arguments.
 - **Architecture tests**: dependency-rule tests in both Go modules
   (`internal/archtest`) and the frontend (`src/arch.test.ts`) run as part of
   the normal `go test` / `vitest` invocations — see

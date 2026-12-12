@@ -2991,7 +2991,7 @@ func mirrorBase(t *testing.T) Config {
 		GatewayURL: "https://gw.example", Token: "x", AgentKey: testAgentKey, Interval: time.Second,
 		Transport: TransportWebSocket, CertMode: CertModeOff, StorageModelsDir: filepath.Join(t.TempDir(), "models"),
 		StorageListenPort: 8700, StorageHFEndpoint: "https://huggingface.co", StorageMaxConcurrentTransfers: 2,
-		MirrorClientPort: DefaultMirrorClientPort,
+		MirrorClientPort: DefaultMirrorClientPort, MirrorClientOCIBasePort: DefaultMirrorClientOCIBasePort,
 	}
 }
 
@@ -3148,6 +3148,38 @@ func TestMirrorClientPortRange(t *testing.T) {
 	}
 }
 
+func TestMirrorClientOCIBasePort(t *testing.T) {
+	base := []string{"-gateway-url=https://gw.example", "-token=x"}
+	load := func(env map[string]string) (Config, error) {
+		return Load(base, func(k string) string { return env[k] })
+	}
+	cfg, err := load(nil)
+	if err != nil || cfg.MirrorClientOCIBasePort != 7481 {
+		t.Fatalf("default: %d, %v; want 7481", cfg.MirrorClientOCIBasePort, err)
+	}
+	cfg, err = load(map[string]string{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "7600"})
+	if err != nil || cfg.MirrorClientOCIBasePort != 7600 {
+		t.Fatalf("env: %d, %v; want 7600", cfg.MirrorClientOCIBasePort, err)
+	}
+	for _, env := range []map[string]string{
+		{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "80"},
+		{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "0"},
+	} {
+		if _, err := load(env); err == nil || !strings.Contains(err.Error(), "mirror_client_oci_base_port") {
+			t.Errorf("env %v: err = %v, want an error naming mirror_client_oci_base_port", env, err)
+		}
+	}
+	// Equal to the client port is not a startup error: the source goes down.
+	cfg, err = load(map[string]string{"OP_AGENT_MIRROR_CLIENT_OCI_BASE_PORT": "7480", "OP_AGENT_MIRROR_CLIENT_PORT": "7480"})
+	if err != nil || cfg.MirrorClientOCIBasePort != 7480 {
+		t.Fatalf("equal ports: %d, %v; want accepted", cfg.MirrorClientOCIBasePort, err)
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","mirror_client_oci_base_port":7650}`)
+	if cfg, err := Load([]string{"-config", path}, func(string) string { return "" }); err != nil || cfg.MirrorClientOCIBasePort != 7650 {
+		t.Errorf("file: %d, %v; want 7650", cfg.MirrorClientOCIBasePort, err)
+	}
+}
+
 func TestMirrorToolUVMustBeAbsolute(t *testing.T) {
 	c := mirrorBase(t)
 	c.MirrorToolUV = "bin/uv"
@@ -3157,5 +3189,30 @@ func TestMirrorToolUVMustBeAbsolute(t *testing.T) {
 	c.MirrorToolUV = filepath.Join(t.TempDir(), "uv")
 	if err := c.Validate(); err != nil {
 		t.Errorf("absolute mirror_tool_uv: Validate() = %v", err)
+	}
+}
+
+func TestMirrorToolAptGetAbsolute(t *testing.T) {
+	c := mirrorBase(t)
+	c.MirrorToolAptGet = "apt-get"
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "mirror_tool_apt_get") {
+		t.Errorf("relative mirror_tool_apt_get: Validate() = %v, want an error naming mirror_tool_apt_get", err)
+	}
+	c.MirrorToolAptGet = "/usr/bin/apt-get"
+	if err := c.Validate(); err != nil {
+		t.Errorf("absolute mirror_tool_apt_get: Validate() = %v", err)
+	}
+	path := writeConfig(t, `{"gateway_url":"https://gw.example","token":"x","mirror_tool_apt_get":" /usr/bin/apt-get "}`)
+	if cfg, err := Load([]string{"-config", path}, func(string) string { return "" }); err != nil || cfg.MirrorToolAptGet != "/usr/bin/apt-get" {
+		t.Errorf("file: %q, %v; want /usr/bin/apt-get", cfg.MirrorToolAptGet, err)
+	}
+	env := func(k string) string {
+		if k == "OP_AGENT_MIRROR_TOOL_APT_GET" {
+			return "/opt/apt/apt-get"
+		}
+		return ""
+	}
+	if cfg, err := Load([]string{"-config", path}, env); err != nil || cfg.MirrorToolAptGet != "/opt/apt/apt-get" {
+		t.Errorf("env over file: %q, %v; want /opt/apt/apt-get", cfg.MirrorToolAptGet, err)
 	}
 }

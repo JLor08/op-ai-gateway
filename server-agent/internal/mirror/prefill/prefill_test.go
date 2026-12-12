@@ -256,7 +256,7 @@ func newRunner(uv *fakeUV) *Runner {
 func run(t *testing.T, r *Runner, pr transfer.MirrorPrefillRun, base string) (transfer.MirrorPrefillResult, []transfer.MirrorPrefillResult) {
 	t.Helper()
 	var progress []transfer.MirrorPrefillResult
-	res := r.Run(context.Background(), pr, base, func(p transfer.MirrorPrefillResult) { progress = append(progress, p) })
+	res := r.Run(context.Background(), pr, base, nil, func(p transfer.MirrorPrefillResult) { progress = append(progress, p) })
 	return res, progress
 }
 
@@ -607,7 +607,7 @@ func TestPrefillUnsupportedType(t *testing.T) {
 	e := newEndpoint(t)
 	uv := &fakeUV{out: map[string]string{}}
 	res, _ := run(t, newRunner(uv), newRun(
-		transfer.MirrorPrefillEntry{Index: 0, Type: "apt", Spec: "curl"},
+		transfer.MirrorPrefillEntry{Index: 0, Type: "npm", Spec: "left-pad"},
 		pypiEntry(1, "s"),
 	), e.base())
 	want := transfer.MirrorPrefillEntryResult{Index: 0, State: "failed", Code: "mirror.prefill_type_unsupported", Message: "prefill does not support this source type"}
@@ -627,7 +627,7 @@ func TestPrefillCancelledRunFails(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	uv := &fakeUV{out: map[string]string{}}
-	res := newRunner(uv).Run(ctx, newRun(pypiEntry(0, "s")), e.base(), func(transfer.MirrorPrefillResult) {})
+	res := newRunner(uv).Run(ctx, newRun(pypiEntry(0, "s")), e.base(), nil, func(transfer.MirrorPrefillResult) {})
 	if res.State != "failed" || len(uv.recorded()) != 0 {
 		t.Fatalf("cancelled run %+v, resolver runs %d", res, len(uv.recorded()))
 	}
@@ -869,7 +869,7 @@ func TestPrefillCancelledDuringDownload(t *testing.T) {
 		<-e.stalled
 		cancel()
 	}()
-	res := newRunner(uv).Run(ctx, newRun(pypiEntry(0, "s"), pypiEntry(1, "s")), e.base(), func(transfer.MirrorPrefillResult) {})
+	res := newRunner(uv).Run(ctx, newRun(pypiEntry(0, "s"), pypiEntry(1, "s")), e.base(), nil, func(transfer.MirrorPrefillResult) {})
 	// The cancellation is not reported as an entry failure.
 	if res.State != "failed" || res.Code != "" || len(res.Entries) != 0 || len(uv.recorded()) != 1 {
 		t.Fatalf("cancelled run %+v, resolver runs %d", res, len(uv.recorded()))
@@ -883,7 +883,7 @@ func TestPrefillCancelledDuringResolveDoesNotWarn(t *testing.T) {
 	uv := &fakeUV{err: context.Canceled, hook: cancel}
 	r := newRunner(uv)
 	logs := logBuffer(r)
-	res := r.Run(ctx, newRun(pypiEntry(0, "s")), e.base(), func(transfer.MirrorPrefillResult) {})
+	res := r.Run(ctx, newRun(pypiEntry(0, "s")), e.base(), nil, func(transfer.MirrorPrefillResult) {})
 	if res.State != "failed" || res.Code != "" || len(res.Entries) != 0 {
 		t.Fatalf("run %+v", res)
 	}
@@ -922,5 +922,36 @@ func TestPrefillTooLargeStops(t *testing.T) {
 		if raw, _ := json.Marshal(p.Artifacts); len(raw) > transfer.MaxPrefillArtifactBytes {
 			t.Fatalf("progress with %d artifact bytes", len(raw))
 		}
+	}
+}
+
+// TestExecRunBoundsOutput: execRun keeps the head of stderr only and fails
+// a run whose stdout exceeds its bound instead of returning a cut list.
+func TestExecRunBoundsOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	ctx := context.Background()
+	script := fmt.Sprintf("head -c %d /dev/zero >&2; echo ok", maxToolStderr+4096)
+	out, errOut, err := execRun(ctx, "sh", []string{"-c", script}, nil, nil)
+	if err != nil || string(out) != "ok\n" || len(errOut) != maxToolStderr {
+		t.Fatalf("stderr overflow: out %q, %d stderr bytes, err %v", out, len(errOut), err)
+	}
+	script = fmt.Sprintf("head -c %d /dev/zero", maxToolStdout+1)
+	out, _, err = execRun(ctx, "sh", []string{"-c", script}, nil, nil)
+	if !errors.Is(err, errToolOutputTooLarge) || len(out) != maxToolStdout {
+		t.Fatalf("stdout overflow: %d bytes, err %v", len(out), err)
+	}
+}
+
+func TestHeadWriter(t *testing.T) {
+	w := &headWriter{limit: 5}
+	for _, p := range []string{"abc", "defg", "hij"} {
+		if n, err := w.Write([]byte(p)); n != len(p) || err != nil {
+			t.Fatalf("Write(%q) = %d, %v", p, n, err)
+		}
+	}
+	if w.buf.String() != "abcde" || !w.cut {
+		t.Fatalf("buf %q cut %v", w.buf.String(), w.cut)
 	}
 }

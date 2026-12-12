@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -48,16 +49,73 @@ func docWith(sec *transfer.MirrorClientSection) transfer.Document {
 	return transfer.Document{ETag: "e", Mirror: sec}
 }
 
-// freePort is a loopback port nothing listens on (best effort).
-func freePort(t *testing.T) int {
+// Test ports come from below every system's ephemeral port range (Linux
+// starts at 32768, macOS and Windows at 49152), so the kernel never hands
+// one to a listener on port 0 or to an outgoing connection, and they are
+// reserved per process (testPorts). That avoids the collisions ports picked
+// from the ephemeral range had: under a full "go test ./..." other
+// processes' port-0 listeners took a port between the check and the bind
+// (and after a listener closed it), so a test reached a stranger's
+// listener. It does not guard against a process that binds fixed ports in
+// this range, such as a concurrent run of these same tests elsewhere.
+const (
+	testPortLow  = 20000
+	testPortHigh = 32000
+)
+
+// testPorts are the ports handed out to running tests of this process.
+var testPorts = struct {
+	sync.Mutex
+	taken map[int]bool
+}{taken: map[int]bool{}}
+
+// freePort is a loopback port nothing listens on, reserved for t.
+func freePort(t *testing.T) int { return reservePorts(t, 1) }
+
+// reservePorts returns the first of n consecutive free loopback ports of
+// the test range, none handed out to another running test; they are
+// released when t ends.
+func reservePorts(t *testing.T, n int) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	testPorts.Lock()
+	defer testPorts.Unlock()
+	span := testPortHigh - testPortLow - n
+	start := rand.IntN(span)
+	for i := range span {
+		p := testPortLow + (start+i)%span
+		if !portsFree(p, n) {
+			continue
+		}
+		for k := range n {
+			testPorts.taken[p+k] = true
+		}
+		t.Cleanup(func() {
+			testPorts.Lock()
+			defer testPorts.Unlock()
+			for k := range n {
+				delete(testPorts.taken, p+k)
+			}
+		})
+		return p
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	t.Fatalf("no %d consecutive free test ports", n)
+	return 0
+}
+
+// portsFree reports whether ports p..p+n-1 are neither reserved nor bound.
+// Called with testPorts held.
+func portsFree(p, n int) bool {
+	for k := range n {
+		if testPorts.taken[p+k] {
+			return false
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p+k)))
+		if err != nil {
+			return false
+		}
+		_ = ln.Close()
+	}
+	return true
 }
 
 func newTestClient(t *testing.T, o Options) *Client {
@@ -561,7 +619,8 @@ func TestClientSetupStatus(t *testing.T) {
 		{`{"version":1,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
 		{`{"version":1,"port":1}`, setupOutdated},
 		{`{"version":2,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
-		{`{"version":3,"port":` + strconv.Itoa(port) + `}`, setupUnknown},
+		{`{"version":3,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
+		{`{"version":4,"port":` + strconv.Itoa(port) + `}`, setupUnknown},
 		{`[1]`, setupUnknown},
 	} {
 		h := &fakeHelper{distro: "Ubuntu", running: true, features: bothFeatures, files: writtenFiles(), setup: json.RawMessage(tc.setup)}
@@ -894,14 +953,14 @@ func TestBindFailureLogsOnce(t *testing.T) {
 	c := newTestClient(t, Options{})
 	c.mu.Lock()
 	for range 3 {
-		if b := c.ensureLocked(nil, addr, netip.Addr{}, nil); b != nil {
+		if b := c.ensureLocked(nil, addr, netip.Addr{}, nil, c.fwd); b != nil {
 			t.Fatal("bound a taken port")
 		}
 	}
 	c.mu.Unlock()
 	_ = taken.Close()
 	c.mu.Lock()
-	b := c.ensureLocked(nil, addr, netip.Addr{}, nil)
+	b := c.ensureLocked(nil, addr, netip.Addr{}, nil, c.fwd)
 	c.mu.Unlock()
 	if b == nil {
 		t.Fatal("no bind after the port came free")
@@ -1025,14 +1084,194 @@ func TestSetupFlagsReported(t *testing.T) {
 	c.Apply(docWith(testSection(st.endpoint(t, "s1"))))
 	c.wslPass(context.Background())
 	caps := c.Caps()
-	want := []string{"hf", "no-pypi"}
-	if row := setupRow(caps, TargetNative); !slices.Equal(row.Flags, want) {
+	if row, want := setupRow(caps, TargetNative), allSetupFlags; !slices.Equal(row.Flags, want) {
 		t.Errorf("native flags = %v, want %v", row.Flags, want)
 	}
-	if row := setupRow(caps, "wsl:Full"); !slices.Equal(row.Flags, want) {
+	if row, want := setupRow(caps, "wsl:Full"), []string{"hf", "no-pypi"}; !slices.Equal(row.Flags, want) {
 		t.Errorf("wsl:Full flags = %v, want %v", row.Flags, want)
 	}
 	if row := setupRow(caps, "wsl:Old"); len(row.Flags) != 0 {
 		t.Errorf("wsl:Old flags = %v, want none", row.Flags)
+	}
+}
+
+func TestCapsReportOCIBasePort(t *testing.T) {
+	c := newTestClient(t, Options{Port: freePort(t), OCIBasePort: 7481})
+	if got := c.Caps().OCIBasePort; got != 7481 {
+		t.Fatalf("OCIBasePort = %d, want 7481", got)
+	}
+}
+
+// allSetupFlags are the optional flags of a current mirror-setup.
+var allSetupFlags = []string{"hf", "no-pypi", "apt", "oci", "docker"}
+
+// goldenAptState is mirrorsetup's goldenAptState (internal/mirrorsetup/
+// apt_test.go), the state.json of an --apt --exclusive run on port 7480;
+// keep the two in step.
+const goldenAptState = `{"version":3,"port":7480,"system_tools":false,"containers":false,"pypi":"pypi","pypi_extra":[],` +
+	`"files":[{"path":"/etc/apt/sources.list.d/op-ai-mirror.sources"}],` +
+	`"apt":{"requested":[{"name":"ubuntu","url":"https://archive.ubuntu.com/ubuntu/"},` +
+	`{"name":"ubuntu-security","url":"https://security.ubuntu.com/ubuntu/"}],` +
+	`"disabled":[{"path":"/etc/apt/sources.list","backup":"/etc/op-ai-mirror/backup/sources.list"},` +
+	`{"path":"/etc/apt/sources.list.d/ubuntu.sources","backup":"/etc/op-ai-mirror/backup/ubuntu.sources"}]},` +
+	`"at":"2026-12-10T09:30:00Z"}`
+
+const archiveURL = "https://archive.ubuntu.com/ubuntu/"
+
+// aptSection is testSection plus the apt sources of goldenAptState, each
+// with its base_url.
+func aptSection(ep transfer.MirrorEndpoint, archive string) *transfer.MirrorClientSection {
+	sec := testSection(ep)
+	eps := []transfer.MirrorEndpoint{ep}
+	sec.Sources = append(sec.Sources,
+		transfer.MirrorRouteSource{Name: "ubuntu", Type: "apt", Endpoints: eps, Config: map[string]string{"base_url": archive}},
+		transfer.MirrorRouteSource{Name: "ubuntu-security", Type: "apt", Endpoints: eps, Config: map[string]string{"base_url": "https://security.ubuntu.com/ubuntu/"}})
+	return sec
+}
+
+// dockerSection is testSection plus dockerhub (library_prefix, offset
+// dockerOffset) and ghcr (offset 5).
+func dockerSection(ep transfer.MirrorEndpoint, dockerOffset int) *transfer.MirrorClientSection {
+	sec := testSection(ep)
+	eps := []transfer.MirrorEndpoint{ep}
+	ghcr := 5
+	sec.Sources = append(sec.Sources,
+		transfer.MirrorRouteSource{Name: "dockerhub", Type: "oci", Endpoints: eps, PortOffset: &dockerOffset, Config: map[string]string{"library_prefix": "true"}},
+		transfer.MirrorRouteSource{Name: "ghcr", Type: "oci", Endpoints: eps, PortOffset: &ghcr})
+	return sec
+}
+
+func writeState(t *testing.T, path, s string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSetupReadsV3State: Task 8's version 3 state is read: current while
+// the profile's apt sources match it, outdated after one changes.
+func TestSetupReadsV3State(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	writeState(t, statePath, goldenAptState)
+	// Not started: nothing binds port 7480.
+	c := newTestClient(t, Options{Port: 7480, SetupStatePath: statePath})
+	c.Apply(docWith(aptSection(st.endpoint(t, "s1"), archiveURL)))
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent || row.Port != 7480 {
+		t.Fatalf("v3 state: %+v, want current", row)
+	}
+	c.Apply(docWith(aptSection(st.endpoint(t, "s1"), "https://deb.example/ubuntu/")))
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated {
+		t.Fatalf("after an apt change: %+v, want outdated", row)
+	}
+}
+
+func TestSetupOutdatedOnAptChange(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	p := strconv.Itoa(port)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	writeState(t, statePath, `{"version":3,"port":`+p+`,"system_tools":false,"containers":false,"pypi":"pypi","pypi_extra":[],"files":[],`+
+		`"apt":{"requested":[{"name":"ubuntu","url":"https://archive.ubuntu.com/ubuntu/"},{"name":"ubuntu-security","url":"https://security.ubuntu.com/ubuntu/"}]},"at":"2026-12-10T09:30:00Z"}`)
+	c := newTestClient(t, Options{Port: port, SetupStatePath: statePath})
+	c.Apply(docWith(aptSection(st.endpoint(t, "s1"), "https://deb.example/ubuntu/")))
+	row := setupRow(c.Caps(), TargetNative)
+	if row.State != setupOutdated {
+		t.Fatalf("changed base_url: %+v, want outdated", row)
+	}
+	if !slices.Equal(row.Flags, allSetupFlags) {
+		t.Fatalf("native flags = %v, want %v", row.Flags, allSetupFlags)
+	}
+	c.Apply(docWith(aptSection(st.endpoint(t, "s1"), archiveURL)))
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent {
+		t.Fatalf("equal apt sources: %+v, want current", row)
+	}
+	// The order counts, and a setup without --apt is outdated too.
+	sec := aptSection(st.endpoint(t, "s1"), archiveURL)
+	n := len(sec.Sources)
+	sec.Sources[n-2], sec.Sources[n-1] = sec.Sources[n-1], sec.Sources[n-2]
+	c.Apply(docWith(sec))
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated {
+		t.Fatalf("swapped apt sources: %+v, want outdated", row)
+	}
+	c.Apply(docWith(aptSection(st.endpoint(t, "s1"), archiveURL)))
+	writeState(t, statePath, `{"version":1,"port":`+p+`}`)
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated {
+		t.Fatalf("no apt recorded: %+v, want outdated", row)
+	}
+}
+
+func TestSetupOutdatedOnOCIPortOrDocker(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	p := strconv.Itoa(port)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	c := newTestClient(t, Options{Port: port, OCIBasePort: 7481, SetupStatePath: statePath})
+	c.Apply(docWith(dockerSection(st.endpoint(t, "s1"), 0)))
+	const oci = `"oci":[{"name":"dockerhub","port":7481},{"name":"ghcr","port":7486}]`
+	writeState(t, statePath, `{"version":3,"port":`+p+`,"files":[],`+oci+`,"docker":"dockerhub"}`)
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent {
+		t.Fatalf("recorded ports: %+v, want current", row)
+	}
+	c.Apply(docWith(dockerSection(st.endpoint(t, "s1"), 1)))
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated {
+		t.Fatalf("dockerhub offset 1: %+v, want outdated", row)
+	}
+	c.Apply(docWith(dockerSection(st.endpoint(t, "s1"), 0)))
+	writeState(t, statePath, `{"version":3,"port":`+p+`,"files":[],`+oci+`,"docker":""}`)
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated {
+		t.Fatalf("no --docker recorded: %+v, want outdated", row)
+	}
+	// A dockerhub port that cannot be used (the main port) is neither
+	// wanted as an oci port nor as the docker source.
+	c2 := newTestClient(t, Options{Port: port, OCIBasePort: port, SetupStatePath: statePath})
+	c2.Apply(docWith(dockerSection(st.endpoint(t, "s1"), 0)))
+	writeState(t, statePath, `{"version":3,"port":`+p+`,"files":[],"oci":[{"name":"ghcr","port":`+strconv.Itoa(port+5)+`}]}`)
+	if row := setupRow(c2.Caps(), TargetNative); row.State != setupCurrent {
+		t.Fatalf("unusable dockerhub port: %+v, want current", row)
+	}
+}
+
+func TestSetupWSLAptGatedByHelperFeature(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	p := strconv.Itoa(port)
+	setup := json.RawMessage(`{"version":3,"port":` + p + `,"files":[],"apt":{"requested":[{"name":"ubuntu","url":"https://archive.ubuntu.com/ubuntu/"},` +
+		`{"name":"ubuntu-security","url":"https://security.ubuntu.com/ubuntu/"}]}}`)
+	hfOnly := &fakeHelper{distro: "HF", running: true, features: []string{"mirror_env", "mirror_config", "mirror_env_hf"}, files: writtenFiles(), setup: setup}
+	full := &fakeHelper{distro: "Full", running: true, features: []string{"mirror_env", "mirror_config", "mirror_env_hf", "mirror_setup_apt_oci"}, files: writtenFiles(), setup: setup}
+	c := newTestClient(t, Options{Port: port, WSL: []HelperCaller{hfOnly, full}})
+	c.Apply(docWith(aptSection(st.endpoint(t, "s1"), "https://deb.example/ubuntu/")))
+	c.wslPass(context.Background())
+	caps := c.Caps()
+	if row := setupRow(caps, "wsl:HF"); row.State != setupCurrent || !slices.Equal(row.Flags, []string{"hf", "no-pypi"}) {
+		t.Errorf("wsl:HF: %+v, want current with flags [hf no-pypi]", row)
+	}
+	if row := setupRow(caps, "wsl:Full"); row.State != setupOutdated || !slices.Equal(row.Flags, allSetupFlags) {
+		t.Errorf("wsl:Full: %+v, want outdated with all flags", row)
+	}
+}
+
+// TestSetupIgnoresOCIBindState: a recorded oci port whose loopback bind
+// failed is still current: the portal's command names it all the same (the
+// static rule), so a re-run could not change anything; the source's row
+// reports the port instead.
+func TestSetupIgnoresOCIBindState(t *testing.T) {
+	st := newStorage(t, ok("index"))
+	port := freePort(t)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	c := newTestClient(t, Options{Port: port, OCIBasePort: 7481, SetupStatePath: statePath})
+	c.Apply(docWith(dockerSection(st.endpoint(t, "s1"), 0)))
+	writeState(t, statePath, `{"version":3,"port":`+strconv.Itoa(port)+`,"files":[],`+
+		`"oci":[{"name":"dockerhub","port":7481},{"name":"ghcr","port":7486}],"docker":"dockerhub"}`)
+	c.mu.Lock()
+	c.bindFailed = map[string]bool{"127.0.0.1:7481": true}
+	c.mu.Unlock()
+	caps := c.Caps()
+	if row := ociRow(caps, "dockerhub"); row.State != stateDown || row.Code != codePortUnavailable {
+		t.Fatalf("dockerhub row = %+v, want the failed bind reported", row)
+	}
+	if row := setupRow(caps, TargetNative); row.State != setupCurrent {
+		t.Fatalf("setup with a bind-failed port: %+v, want current", row)
 	}
 }

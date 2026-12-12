@@ -21,14 +21,17 @@ var ErrUnverifiedMismatch = fmt.Errorf("mirror: stored unverified content does n
 // Check is what an artifact is verified against: a SHA-256 of the body
 // and/or the git blob id (SHA-1 over "blob <Size>\x00" plus the body) with
 // the body's Size, which GitBlobSHA1 requires (>= 0). An empty Check is
-// ErrIntegrityUnknown.
+// ErrIntegrityUnknown. MaxSize (> 0) bounds a fetched body: a longer one
+// (by Content-Length or by the bytes that arrive) fails the download with
+// ErrUpstream and nothing is stored; a stored entry is served whatever its
+// size.
 type Check struct {
 	SHA256, GitBlobSHA1 string
-	Size                int64
+	Size, MaxSize       int64
 }
 
 func (c Check) valid() bool {
-	if c.SHA256 == "" && c.GitBlobSHA1 == "" {
+	if (c.SHA256 == "" && c.GitBlobSHA1 == "") || c.MaxSize < 0 {
 		return false
 	}
 	return c.GitBlobSHA1 == "" || c.Size >= 0

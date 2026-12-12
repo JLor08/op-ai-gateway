@@ -100,7 +100,7 @@ type blockingRunner struct {
 	returned chan struct{}
 }
 
-func (b *blockingRunner) Run(ctx context.Context, run transfer.MirrorPrefillRun, _ string, _ func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
+func (b *blockingRunner) Run(ctx context.Context, run transfer.MirrorPrefillRun, _ string, _ func() []mirror.FetchRecord, _ func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
 	close(b.started)
 	<-ctx.Done()
 	close(b.returned)
@@ -302,7 +302,7 @@ type reportingRunner struct {
 	afterReport  map[string]store.Origin
 }
 
-func (f *reportingRunner) Run(_ context.Context, run transfer.MirrorPrefillRun, _ string, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
+func (f *reportingRunner) Run(_ context.Context, run transfer.MirrorPrefillRun, _ string, _ func() []mirror.FetchRecord, progress func(transfer.MirrorPrefillResult)) transfer.MirrorPrefillResult {
 	res := transfer.MirrorPrefillResult{
 		RunID: run.RunID, State: "running",
 		Entries:   []transfer.MirrorPrefillEntryResult{},

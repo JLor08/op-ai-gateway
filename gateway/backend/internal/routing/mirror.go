@@ -79,9 +79,13 @@ type MirrorSource struct {
 // MirrorProfileSource is one source of a profile. Primary flags the
 // profile's default index among its sources of one type (the pypi default
 // index); the position is the source's index in MirrorProfile.Sources.
+// PortOffset is the gateway-assigned offset of the source's own forwarder
+// port on the profile's AI servers (an oci source: the agent's OCI base port
+// plus the offset), -1 for a source without an own port.
 type MirrorProfileSource struct {
-	SourceID string
-	Primary  bool
+	SourceID   string
+	Primary    bool
+	PortOffset int
 }
 
 // MirrorPrefillEntry is one entry of a profile's prefill list; the position

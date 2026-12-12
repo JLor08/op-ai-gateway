@@ -5456,6 +5456,16 @@ const de = {
   mirrorPrefillSha256: 'SHA-256 (optional)',
   mirrorPrefillIncludeHint: '1 bis 32 Muster, durch Kommas getrennt',
   mirrorPrefillSha256Invalid: 'Genau 64 Hex-Zeichen erwartet',
+  mirrorPrefillAptPackage: 'Paket',
+  mirrorPrefillAptPackageHelp:
+    'Paketname, optional mit =Version (z. B. curl oder libc6=2.39-0ubuntu8)',
+  mirrorPrefillAptPackageInvalid:
+    'Kein gültiger Paketname (Kleinbuchstaben, Ziffern, + . -; optional =Version)',
+  mirrorPrefillOciImage: 'Image',
+  mirrorPrefillOciImageHelp: 'Image-Referenz [Registry/]Name[:Tag|@sha256:Digest]',
+  mirrorPrefillOciImageInvalid: 'Keine gültige Image-Referenz',
+  mirrorPrefillOciPlatform: (a: string) => `Plattform: ${a}`,
+  mirrorProfilePortOffset: (a: number) => `Port +${a} (relativ zum OCI-Basisport)`,
   mirrorPrefillUrlHttps: 'Die URL muss mit https:// beginnen',
   mirrorRepoTypeModel: 'Modell',
   mirrorRepoTypeDataset: 'Datensatz',
@@ -5599,8 +5609,23 @@ const de = {
   mirrorServerSetupCommandsHelp:
     'Einmal je Ziel als root ausführen; erneut, wenn die Einrichtung als veraltet markiert ist.',
   mirrorServerNoSetupCommands:
-    'Kein Einrichtungsbefehl: Das Profil hat keine pypi-Quelle, oder der Agent meldet kein Einrichtungsprogramm.',
+    'Kein Einrichtungsbefehl: Das Einrichtungsprogramm des Agents unterstützt nichts, was das Profil braucht (pypi, Hugging Face, apt oder einen nutzbaren OCI-Port), oder der Agent meldet kein Einrichtungsprogramm.',
   mirrorCopyCommand: (a: string) => `Befehl für ${a} kopieren`,
+  mirrorSetupExclusive: 'Nur über den Mirror (apt-Quellen exklusiv)',
+  mirrorSetupExclusiveHelp:
+    'Deaktiviert ursprüngliche apt-Einträge, deren Adressen der Mirror vollständig abdeckt (mit --remove wiederherstellbar). Andere Einträge bleiben aktiv, mit Warnung.',
+  mirrorSetupIgnoreValidUntil: 'Valid-Until ignorieren',
+  mirrorSetupIgnoreValidUntilWarning:
+    'Signierte Paketlisten werden auch nach Ablauf ihrer Gültigkeit akzeptiert, solange der Mirror offline ist. Das schwächt den Schutz von apt vor veralteten Listen.',
+  mirrorSetupDockerRestart:
+    'Meldet mirror-setup, dass sich daemon.json geändert hat, Docker neu starten; das stoppt laufende Container.',
+  mirrorServerPort: 'Port',
+  errorMirrorPortUnavailable: 'Port nicht verfügbar',
+  mirrorOciRoutesTitle: 'OCI-Images über den Mirror ziehen',
+  mirrorOciRouteRewrite: (a: string, b: number) => `${a}/<image> ziehen als 127.0.0.1:${b}/<image>`,
+  mirrorOciRouteDockerHub: (a: number) =>
+    `Docker Hub: Images über 127.0.0.1:${a} ziehen oder den Mirror im Docker-Daemon eintragen`,
+  mirrorOciRouteNoPort: 'Kein Port verfügbar (Quelle wird nicht bedient)',
   mirrorServerContainerEnv: 'Umgebung für Container',
   mirrorCopyContainerEnv: 'Umgebung kopieren',
 } satisfies Record<string, PortalMessageValue>;
@@ -10503,6 +10528,16 @@ const en: PortalMessages = {
   mirrorPrefillSha256: 'SHA-256 (optional)',
   mirrorPrefillIncludeHint: '1 to 32 patterns, separated by commas',
   mirrorPrefillSha256Invalid: 'Expected exactly 64 hex digits',
+  mirrorPrefillAptPackage: 'Package',
+  mirrorPrefillAptPackageHelp:
+    'Package name, optionally with =version (e.g. curl or libc6=2.39-0ubuntu8)',
+  mirrorPrefillAptPackageInvalid:
+    'Not a valid package name (lower-case letters, digits, + . -; optional =version)',
+  mirrorPrefillOciImage: 'Image',
+  mirrorPrefillOciImageHelp: 'Image reference [registry/]name[:tag|@sha256:digest]',
+  mirrorPrefillOciImageInvalid: 'Not a valid image reference',
+  mirrorPrefillOciPlatform: (a: string) => `Platform: ${a}`,
+  mirrorProfilePortOffset: (a: number) => `port +${a} (relative to the OCI base port)`,
   mirrorPrefillUrlHttps: 'The URL must start with https://',
   mirrorRepoTypeModel: 'Model',
   mirrorRepoTypeDataset: 'Dataset',
@@ -10643,8 +10678,23 @@ const en: PortalMessages = {
   mirrorServerSetupCommandsHelp:
     'Run once per target as root; again when the setup is marked outdated.',
   mirrorServerNoSetupCommands:
-    'No setup command: the profile has no pypi source, or the agent reports no setup binary.',
+    "No setup command: the agent's setup program supports nothing the profile needs (pypi, Hugging Face, apt or a usable OCI port), or the agent reports no setup program.",
   mirrorCopyCommand: (a: string) => `Copy the command for ${a}`,
+  mirrorSetupExclusive: 'Mirror only (exclusive apt sources)',
+  mirrorSetupExclusiveHelp:
+    'Disables original apt entries whose URIs the mirror fully covers (restorable with --remove). Other entries stay enabled, with a warning.',
+  mirrorSetupIgnoreValidUntil: 'Ignore Valid-Until',
+  mirrorSetupIgnoreValidUntilWarning:
+    "Signed package lists keep being accepted after their validity period while the mirror is offline. This weakens apt's protection against stale lists.",
+  mirrorSetupDockerRestart:
+    'If mirror-setup reports that daemon.json changed, restart Docker; this stops running containers.',
+  mirrorServerPort: 'Port',
+  errorMirrorPortUnavailable: 'Port unavailable',
+  mirrorOciRoutesTitle: 'Pulling OCI images through the mirror',
+  mirrorOciRouteRewrite: (a: string, b: number) => `Pull ${a}/<image> as 127.0.0.1:${b}/<image>`,
+  mirrorOciRouteDockerHub: (a: number) =>
+    `Docker Hub: pull images through 127.0.0.1:${a} or set the mirror in the Docker daemon`,
+  mirrorOciRouteNoPort: 'No port available (the source is not served)',
   mirrorServerContainerEnv: 'Environment for containers',
   mirrorCopyContainerEnv: 'Copy the environment',
 };

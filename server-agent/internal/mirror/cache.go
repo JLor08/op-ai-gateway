@@ -33,9 +33,10 @@ const (
 	maxMetaBytes = 256 << 20
 	copyBufSize  = 32 << 10
 
-	// metaContentType and metaETag are the metadata keys a stored entry keeps
-	// of the upstream Content-Type and ETag headers.
-	metaContentType = "content-type"
+	// MetaContentType and metaETag are the metadata keys a stored entry keeps
+	// of the upstream Content-Type and ETag headers; adapters read the
+	// content type through the exported name.
+	MetaContentType = "content-type"
 	metaETag        = "etag"
 	// MetaLink is the stored meta key of the upstream's (or a peer's) Link
 	// header of a metadata document.
@@ -176,16 +177,50 @@ func (c *Cache) get(ctx context.Context, src Source, key, upstreamURL string, h 
 	return resp, nil
 }
 
+// ErrNoUpstream: Get on a peer cache, which has no upstream to ask.
+var ErrNoUpstream = errors.New("mirror: cache has no upstream")
+
+// Get requests rawURL of src from the upstream through the fetcher (no
+// store, no flight); the caller owns the body. A peer cache has no upstream:
+// it returns ErrNoUpstream and makes no request.
+func (c *Cache) Get(ctx context.Context, src Source, rawURL string, h http.Header) (*http.Response, error) {
+	if c.peer != nil {
+		return nil, ErrNoUpstream
+	}
+	return c.f.Get(ctx, src, rawURL, h)
+}
+
+// putArtifact stores body as a KindArtifact entry after the SHA-256 check.
+func (c *Cache) putArtifact(source, key string, body []byte, sha256Hex string, meta map[string]string, origin store.Origin) (store.Entry, error) {
+	// An empty or malformed hash would skip the store's check: refuse it
+	// before anything is written. The comparison is case-insensitive.
+	if raw, err := hex.DecodeString(sha256Hex); err != nil || len(raw) != sha256.Size {
+		return store.Entry{}, ErrIntegrityUnknown
+	}
+	sha256Hex = strings.ToLower(sha256Hex)
+	w, err := c.st.Begin(source, key, store.KindArtifact)
+	if err != nil {
+		return store.Entry{}, err
+	}
+	if err := w.Expect(int64(len(body))); err != nil {
+		w.Abort()
+		return store.Entry{}, err
+	}
+	if _, err := w.Write(body); err != nil {
+		w.Abort()
+		return store.Entry{}, err
+	}
+	return w.Commit(meta, origin, sha256Hex)
+}
+
 // statusError is the StatusError of a non-200 answer to a request for src,
 // marked OffBase when an upstream answer came from another host than the
 // base host (a peer's answer is relayed as the peer gave it).
 func (c *Cache) statusError(src Source, resp *http.Response) *StatusError {
-	se := newStatusError(resp)
 	if c.peer == nil {
-		base, err := src.BaseHost()
-		se.OffBase = err != nil || offBase(resp, base)
+		return ResponseError(src, resp)
 	}
-	return se
+	return newStatusError(resp)
 }
 
 // Artifact is ArtifactChecked with a SHA-256 check; an empty expectSHA256 is
@@ -275,7 +310,7 @@ func (c *Cache) takeFlight(fl *flight, src Source, key, upstreamURL string, chk 
 // sameCheck reports whether two checks ask for the same content: a checked
 // caller joins only a flight that verifies what it asked for.
 func sameCheck(a, b Check) bool {
-	return strings.EqualFold(a.SHA256, b.SHA256) && strings.EqualFold(a.GitBlobSHA1, b.GitBlobSHA1) && a.Size == b.Size
+	return strings.EqualFold(a.SHA256, b.SHA256) && strings.EqualFold(a.GitBlobSHA1, b.GitBlobSHA1) && a.Size == b.Size && a.MaxSize == b.MaxSize
 }
 
 // awaitFlight waits until fl has ended, without taking a reference on it.
@@ -432,7 +467,7 @@ func (c *Cache) lead(ctx context.Context, fl *flight, src Source, upstreamURL st
 		if c.commitHook != nil {
 			c.commitHook(fl.key.key)
 		}
-		entry, err = c.commitFlight(fl, w, map[string]string{metaContentType: ctype}, origin, written)
+		entry, err = c.commitFlight(fl, w, map[string]string{MetaContentType: ctype}, origin, written)
 	}
 	// Leave the map before reporting done: a caller that no longer finds
 	// the flight finds the committed entry, or fetches again after a
@@ -525,6 +560,9 @@ func (c *Cache) beginDownload(fl *flight, resp *http.Response) (*store.Writer, e
 	if err != nil {
 		return nil, err
 	}
+	if limit := fl.chk.MaxSize; limit > 0 && resp.ContentLength > limit {
+		return w, fmt.Errorf("%w: body larger than %d bytes", ErrUpstream, limit)
+	}
 	if resp.ContentLength >= 0 {
 		if err := w.Expect(resp.ContentLength); err != nil {
 			return w, err
@@ -541,19 +579,17 @@ func (c *Cache) beginDownload(fl *flight, resp *http.Response) (*store.Writer, e
 // grows. It returns nil once body ended cleanly.
 func (c *Cache) copyBody(fl *flight, w *store.Writer, body io.Reader) error {
 	buf := make([]byte, copyBufSize)
+	var copied int64
 	for {
 		n, rerr := body.Read(buf)
+		copied += int64(n)
+		if limit := fl.chk.MaxSize; limit > 0 && copied > limit {
+			return fmt.Errorf("%w: body larger than %d bytes", ErrUpstream, limit)
+		}
 		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			if werr := storeChunk(fl, w, buf[:n]); werr != nil {
 				return werr
 			}
-			if fl.gitHash != nil {
-				_, _ = fl.gitHash.Write(buf[:n])
-			}
-			fl.mu.Lock()
-			fl.written += int64(n)
-			fl.notify()
-			fl.mu.Unlock()
 		}
 		if errors.Is(rerr, io.EOF) {
 			return nil
@@ -562,6 +598,22 @@ func (c *Cache) copyBody(fl *flight, w *store.Writer, body io.Reader) error {
 			return fmt.Errorf("%w: %w", ErrUpstream, rerr)
 		}
 	}
+}
+
+// storeChunk writes p to w, hashes it for a git blob check and publishes
+// the grown written count on fl.
+func storeChunk(fl *flight, w *store.Writer, p []byte) error {
+	if _, err := w.Write(p); err != nil {
+		return err
+	}
+	if fl.gitHash != nil {
+		_, _ = fl.gitHash.Write(p)
+	}
+	fl.mu.Lock()
+	fl.written += int64(len(p))
+	fl.notify()
+	fl.mu.Unlock()
+	return nil
 }
 
 // Remove deletes exactly the entry key of src (no prefix match); a missing
@@ -810,7 +862,7 @@ func (c *Cache) refreshMeta(ctx context.Context, job metaJob) (store.Entry, []by
 	}
 	meta := map[string]string{}
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		meta[metaContentType] = ct
+		meta[MetaContentType] = ct
 	}
 	if etag := resp.Header.Get("ETag"); etag != "" {
 		meta[metaETag] = etag
@@ -922,7 +974,7 @@ type blobStream struct {
 }
 
 func newBlobStream(b *store.Blob, e store.Entry) *blobStream {
-	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[metaContentType], entry: e}
+	return &blobStream{Blob: b, size: e.Size, ctype: e.Meta[MetaContentType], entry: e}
 }
 
 // StreamEntry returns the stored entry s serves: true for a complete stored

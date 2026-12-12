@@ -48,17 +48,51 @@ func uvEnv(home, defaultIndex string, extra []string) []string {
 	return env
 }
 
+// The bounds of a tool's buffered output: stdout is parsed (uv's pins), so
+// an overflow is an error rather than a silently cut list; of stderr only
+// the head is kept, which is all the log takes (boundedOutput).
+const (
+	maxToolStdout = 16 << 20
+	maxToolStderr = 64 << 10
+)
+
+// errToolOutputTooLarge: a tool printed more than maxToolStdout bytes.
+var errToolOutputTooLarge = errors.New("prefill: the tool's output is too large")
+
 // execRun runs name with args, env and stdin under ctx and returns its
-// stdout and stderr. It is the default Options.Run.
+// stdout and stderr, both bounded (maxToolStdout, maxToolStderr). It is the
+// default Options.Run.
 func execRun(ctx context.Context, name string, args, env []string, stdin []byte) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = env
 	cmd.Stdin = bytes.NewReader(stdin)
-	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errOut
+	out, errOut := &headWriter{limit: maxToolStdout}, &headWriter{limit: maxToolStderr}
+	cmd.Stdout, cmd.Stderr = out, errOut
 	cmd.WaitDelay = execWaitDelay
 	err = cmd.Run()
-	return out.Bytes(), errOut.Bytes(), err
+	if err == nil && out.cut {
+		err = errToolOutputTooLarge
+	}
+	return out.buf.Bytes(), errOut.buf.Bytes(), err
+}
+
+// headWriter keeps the first limit bytes written to it and drops the rest
+// (cut reports that some were dropped); it never fails, so the tool is
+// never stopped by a full pipe.
+type headWriter struct {
+	buf   bytes.Buffer
+	limit int
+	cut   bool
+}
+
+func (w *headWriter) Write(p []byte) (int, error) {
+	if room := w.limit - w.buf.Len(); room < len(p) {
+		w.cut = true
+		w.buf.Write(p[:max(room, 0)])
+		return len(p), nil
+	}
+	w.buf.Write(p)
+	return len(p), nil
 }
 
 // toolNotFound reports whether a run failed because the program does not

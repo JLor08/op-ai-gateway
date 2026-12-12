@@ -4,6 +4,7 @@
 package serve
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/transfer"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,7 +67,7 @@ func TestInternalEndpointTokenAndRouting(t *testing.T) {
 	// All httptest TLS servers share one certificate.
 	e := newSvc(t, func(o *Options) { o.PeerTLS = peerTLS(peerA) })
 	e.s.Apply(docOf(section(true)))
-	base, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{
 		{Name: "pypi", Type: "pypi"},
 		{Name: "remote", Type: "pypi", Endpoints: []transfer.MirrorEndpoint{
 			endpointOf(t, peerA, "peer-a", true), endpointOf(t, peerB, "peer-b", true), endpointOf(t, peerC, "peer-c", true),
@@ -76,6 +78,7 @@ func TestInternalEndpointTokenAndRouting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	base := ir.base
 	defer stop()
 	if !regexp.MustCompile(`^http://127\.0\.0\.1:[0-9]+/r/[0-9a-f]{64}/$`).MatchString(base) {
 		t.Fatalf("base %q", base)
@@ -168,10 +171,11 @@ func TestInternalEndpointAllFailing(t *testing.T) {
 	dead.Close()
 	e := newSvc(t, func(o *Options) { o.PeerTLS = peerTLS(dead) })
 	e.s.Apply(docOf(section(true)))
-	base, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "remote", Endpoints: []transfer.MirrorEndpoint{ep}}})
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "remote", Endpoints: []transfer.MirrorEndpoint{ep}}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	base := ir.base
 	defer stop()
 	a := do(t, http.MethodGet, base+"remote/simple/demo/", "", nil)
 	if a.status != http.StatusBadGateway || a.code() != "mirror.upstream_failed" {
@@ -193,10 +197,11 @@ func TestInternalStopWaitsForHandlers(t *testing.T) {
 	defer releasePeer() // runs before peer.Close, also when the test fails
 	e := newSvc(t, func(o *Options) { o.PeerTLS = peerTLS(peer) })
 	e.s.Apply(docOf(section(true)))
-	base, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "remote", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "peer", true)}}})
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "remote", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "peer", true)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	base := ir.base
 	defer stop()
 	type result struct {
 		status int
@@ -253,10 +258,11 @@ func TestInternalProxyWithoutPeerKey(t *testing.T) {
 	m := section(true)
 	m.PeerKey = ""
 	e.s.Apply(docOf(m))
-	base, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "remote", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "peer", true)}}})
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "remote", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "peer", true)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	base := ir.base
 	defer stop()
 	a := do(t, http.MethodGet, base+"remote/simple/demo/", "", nil)
 	if a.status != http.StatusBadGateway || a.code() != "mirror.upstream_failed" {
@@ -306,13 +312,14 @@ func TestInternalEndpointSetsBaseAndForwardsExpect(t *testing.T) {
 		Sources:   []transfer.MirrorSourceSpec{{Name: "local", Type: "echo", Config: map[string]string{"base_url": "https://up.example/"}}},
 		PeerKey:   peerSecret,
 	}))
-	base, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{
 		{Name: "local", Type: "echo"},
 		{Name: "remote", Type: "echo", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "peer", true)}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	base := ir.base
 	defer stop()
 	expect := strings.Repeat("ab", 32)
 	h := http.Header{}
@@ -369,12 +376,13 @@ func TestProxiedPrefillMarksHolderCopies(t *testing.T) {
 
 	resolver := newSvc(t, nil)
 	resolver.s.Apply(docOf(&transfer.MirrorServeSection{Retention: transfer.MirrorRetention{Mode: "keep"}, PeerKey: storageKey}))
-	base, stop, err := resolver.s.startInternal("run-1", []transfer.MirrorRouteSource{
+	ir, stop, err := resolver.s.startInternal("run-1", []transfer.MirrorRouteSource{
 		{Name: "pypi", Type: "pypi", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, holder.srv, "holder-1", false)}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	base := ir.base
 	defer stop()
 	for _, path := range []string{page, wheelPath("1.0")} {
 		a := do(t, http.MethodGet, base+"pypi/"+path, "", nil)
@@ -393,5 +401,340 @@ func TestProxiedPrefillMarksHolderCopies(t *testing.T) {
 	}
 	if _, ok := resolver.s.st.Lookup("pypi", wheelPath("1.0")); ok {
 		t.Fatal("the resolver stored a proxied answer")
+	}
+}
+
+// keyAdapter's handler answers per path: a status and, when set, an
+// X-OP-Mirror-Key, as the apt adapter names the store key it served.
+type keyAdapter struct{ answers map[string]keyAnswer }
+
+type keyAnswer struct {
+	status int
+	key    string
+	// declare sets a Content-Length ("body" is 4 bytes); stream writes
+	// 64 KiB chunks until a write fails; wrote is closed after the body is
+	// out and hold, when set, keeps the handler from returning until closed.
+	declare int
+	stream  bool
+	wrote   chan struct{}
+	hold    chan struct{}
+}
+
+func (keyAdapter) Type() sample.MirrorType {
+	return sample.MirrorType{Type: "apt", AdapterVersion: 1}
+}
+func (keyAdapter) BaseURLField() string { return "base_url" }
+func (a keyAdapter) Handler(mirror.Env) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ans, ok := a.answers[strings.TrimPrefix(r.URL.Path, "/")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if ans.key != "" {
+			w.Header().Set(mirror.HeaderKey, ans.key)
+		}
+		if ans.declare != 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(ans.declare))
+		}
+		w.WriteHeader(ans.status)
+		if ans.stream {
+			streamUntilFailure(w)
+			return
+		}
+		_, _ = w.Write([]byte("body"))
+		_ = http.NewResponseController(w).Flush()
+		if ans.wrote != nil {
+			close(ans.wrote)
+		}
+		if ans.hold != nil {
+			<-ans.hold
+		}
+	})
+}
+
+// streamUntilFailure writes 64 KiB chunks (at most 1 GiB) until a write
+// fails.
+func streamUntilFailure(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	chunk := make([]byte, 64<<10)
+	for range 1 << 14 {
+		if _, err := w.Write(chunk); err != nil {
+			return
+		}
+		if rc.Flush() != nil {
+			return
+		}
+	}
+}
+
+// readSomeAndLeave GETs u, reads one chunk of the body and closes the
+// connection.
+func readSomeAndLeave(t *testing.T, u string) {
+	t.Helper()
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr}).Get(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(resp.Body, make([]byte, 1024)); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+}
+
+func keySection() *transfer.MirrorServeSection {
+	return &transfer.MirrorServeSection{
+		Internet:  true,
+		Retention: transfer.MirrorRetention{Mode: "keep"},
+		Sources:   []transfer.MirrorSourceSpec{{Name: "apt", Type: "apt", Config: map[string]string{"base_url": "https://archive.example.org/ubuntu/"}}},
+		PeerKey:   peerSecret,
+	}
+}
+
+// TestInternalRecordsServedKeys: every GET the endpoint answers 200 is
+// recorded with its source, holder and key (the answer's X-OP-Mirror-Key
+// when it is a usable key, else the decoded path below the source), in
+// request order and once each.
+func TestInternalRecordsServedKeys(t *testing.T) {
+	byHash := "dists/noble/main/binary-amd64/by-hash/SHA256/" + strings.Repeat("ab", 32)
+	const relayedPath = "pool/main/c/curl/curl_8.5.0_amd64.deb"
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/mirror/apt/"+relayedPath {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("peer deb"))
+	}))
+	defer peer.Close()
+	e := newSvc(t, func(o *Options) {
+		o.PeerTLS = peerTLS(peer)
+		o.Adapters = []mirror.Adapter{keyAdapter{answers: map[string]keyAnswer{
+			"dists/noble/main/binary-amd64/Packages.xz": {status: 200, key: byHash},
+			"pool/a.deb": {status: 200},
+			"pool/c.deb": {status: 200, key: "../x"},
+			"pool/b.deb": {status: 404},
+		}}}
+	})
+	e.s.Apply(docOf(keySection()))
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{
+		{Name: "apt", Type: "apt", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "s2", true)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	for _, p := range []string{"dists/noble/main/binary-amd64/Packages.xz", "pool/a.deb", "pool/b.deb"} {
+		do(t, http.MethodGet, ir.base+"apt/"+p, "", nil)
+	}
+	// A HEAD answered 200 is no fetch.
+	do(t, http.MethodHead, ir.base+"apt/pool/a.deb", "", nil)
+
+	// The source leaves this server's document: the endpoint relays it to
+	// the peer s2.
+	e.s.Apply(docOf(&transfer.MirrorServeSection{Retention: transfer.MirrorRetention{Mode: "keep"}, PeerKey: peerSecret}))
+	if a := do(t, http.MethodGet, ir.base+"apt/"+relayedPath, "", nil); a.status != 200 || a.header.Get(mirror.HeaderHolder) != "s2" {
+		t.Fatalf("relayed: %d %v", a.status, a.header)
+	}
+	if a := do(t, http.MethodGet, ir.base+"apt/pool/missing.deb", "", nil); a.status != 404 {
+		t.Fatalf("relayed 404: %d", a.status)
+	}
+	want := []mirror.FetchRecord{
+		{Source: "apt", Key: byHash},
+		{Source: "apt", Key: "pool/a.deb"},
+		{Source: "apt", Holder: "s2", Key: relayedPath},
+	}
+	if got := ir.fetched(); !slices.Equal(got, want) {
+		t.Fatalf("records %+v, want %+v", got, want)
+	}
+
+	// A repeat adds nothing.
+	do(t, http.MethodGet, ir.base+"apt/"+relayedPath, "", nil)
+	if got := ir.fetched(); !slices.Equal(got, want) {
+		t.Fatalf("records after a repeat %+v", got)
+	}
+
+	// A key header with a ".." segment records the path instead.
+	e.s.Apply(docOf(keySection()))
+	do(t, http.MethodGet, ir.base+"apt/pool/c.deb", "", nil)
+	got := ir.fetched()
+	if len(got) != 4 || got[3] != (mirror.FetchRecord{Source: "apt", Key: "pool/c.deb"}) {
+		t.Fatalf("records %+v", got)
+	}
+	// fetched returns a copy.
+	got[0].Key = "changed"
+	if ir.fetched()[0].Key != byHash {
+		t.Fatal("fetched returned the endpoint's own slice")
+	}
+}
+
+func TestRecordKey(t *testing.T) {
+	for _, c := range []struct{ header, tail, want string }{
+		{"dists/noble/InRelease", "dists/noble/InRelease", "dists/noble/InRelease"},
+		{"", "pool/a%2Bb.deb", "pool/a+b.deb"},
+		{"../x", "pool/c.deb", "pool/c.deb"},
+		{"a/../b", "pool/c.deb", "pool/c.deb"},
+		{"a/..", "pool/c.deb", "pool/c.deb"},
+		{"a/..b/c", "pool/c.deb", "a/..b/c"},
+		{"bad\x01key", "pool/c.deb", "pool/c.deb"},
+		{"café", "pool/c.deb", "pool/c.deb"},
+		{strings.Repeat("k", 1024), "p", strings.Repeat("k", 1024)},
+		{strings.Repeat("k", 1025), "p", "p"},
+		{"", "bad%zz", ""},
+	} {
+		if got := recordKey(c.header, c.tail); got != c.want {
+			t.Errorf("recordKey(%q, %q) = %q, want %q", c.header, c.tail, got, c.want)
+		}
+	}
+}
+
+// TestInternalRecordsBounded: a run records at most maxRecords distinct
+// fetches.
+func TestInternalRecordsBounded(t *testing.T) {
+	answers := map[string]keyAnswer{}
+	for i := range 20001 {
+		answers["pool/"+strconv.Itoa(i)+".deb"] = keyAnswer{status: 200}
+	}
+	e := newSvc(t, func(o *Options) { o.Adapters = []mirror.Adapter{keyAdapter{answers: answers}} })
+	e.s.Apply(docOf(keySection()))
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "apt", Type: "apt"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	for i := range 20001 {
+		// Straight through the handler: 20 001 loopback requests would only
+		// add time.
+		rec := httptest.NewRecorder()
+		ir.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, ir.base+"apt/pool/"+strconv.Itoa(i)+".deb", http.NoBody))
+		if rec.Code != 200 {
+			t.Fatalf("request %d: %d", i, rec.Code)
+		}
+	}
+	got := ir.fetched()
+	if len(got) != 20000 || got[19999].Key != "pool/19999.deb" {
+		t.Fatalf("%d records, last %+v", len(got), got[len(got)-1])
+	}
+}
+
+// TestInternalFetchedWaitsForHandlers: a client can hold an answer's last
+// byte before its handler records it; fetched waits for the run's handlers
+// in flight, so the record is in. A handler that outlives the settle time is
+// not waited for.
+func TestInternalFetchedWaitsForHandlers(t *testing.T) {
+	wrote, hold := make(chan struct{}), make(chan struct{})
+	wrote2, hold2 := make(chan struct{}), make(chan struct{})
+	e := newSvc(t, func(o *Options) {
+		o.Adapters = []mirror.Adapter{keyAdapter{answers: map[string]keyAnswer{
+			"pool/held.deb":  {status: 200, declare: 4, wrote: wrote, hold: hold},
+			"pool/stuck.deb": {status: 200, declare: 4, wrote: wrote2, hold: hold2},
+		}}}
+	})
+	e.s.Apply(docOf(keySection()))
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{{Name: "apt", Type: "apt"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	// Deferred after stop, so they run first: stop waits for the handlers.
+	releaseHold := sync.OnceFunc(func() { close(hold) })
+	defer releaseHold()
+	releaseHold2 := sync.OnceFunc(func() { close(hold2) })
+	defer releaseHold2()
+	// The goroutines only report: the test fails on its own goroutine.
+	got := make(chan getResult, 1)
+	go func() { got <- getBody(ir.base + "apt/pool/held.deb") }()
+	// The client has the whole body while the handler still runs.
+	if g := <-got; g.err != nil || string(g.body) != "body" {
+		t.Fatalf("body %q, %v", g.body, g.err)
+	}
+	<-wrote
+	records := make(chan []mirror.FetchRecord, 1)
+	go func() { records <- ir.fetched() }()
+	select {
+	case r := <-records:
+		t.Fatalf("fetched returned %+v while a handler was in flight", r)
+	case <-time.After(200 * time.Millisecond):
+	}
+	releaseHold()
+	want := []mirror.FetchRecord{{Source: "apt", Key: "pool/held.deb"}}
+	if r := <-records; !slices.Equal(r, want) {
+		t.Fatalf("records %+v, want %+v", r, want)
+	}
+
+	// A handler that does not finish within the settle time.
+	ir.mu.Lock()
+	ir.settle = 100 * time.Millisecond
+	ir.mu.Unlock()
+	stuck := make(chan getResult, 1)
+	go func() { stuck <- getBody(ir.base + "apt/pool/stuck.deb") }()
+	<-wrote2
+	start := time.Now()
+	if r := ir.fetched(); !slices.Equal(r, want) || time.Since(start) > 5*time.Second {
+		t.Fatalf("records %+v after %v", r, time.Since(start))
+	}
+	releaseHold2()
+	if g := <-stuck; g.err != nil || string(g.body) != "body" {
+		t.Fatalf("stuck answer %q, %v", g.body, g.err)
+	}
+}
+
+// getResult is a GET's body or error, sent from a goroutine to the test.
+type getResult struct {
+	body []byte
+	err  error
+}
+
+// getBody GETs u and reads the whole body. It never fails the test, so a
+// goroutine may call it.
+func getBody(u string) getResult {
+	resp, err := http.Get(u)
+	if err != nil {
+		return getResult{err: err}
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err == nil && resp.StatusCode != http.StatusOK {
+		err = errors.New("status " + resp.Status)
+	}
+	return getResult{body: b, err: err}
+}
+
+// TestInternalRecordsOnlyFullBodies: an answer whose body did not reach the
+// client in full is not recorded: fewer bytes than its Content-Length, a
+// local client that left mid-body, a relayed one that did.
+func TestInternalRecordsOnlyFullBodies(t *testing.T) {
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		streamUntilFailure(w)
+	}))
+	defer peer.Close()
+	e := newSvc(t, func(o *Options) {
+		o.PeerTLS = peerTLS(peer)
+		o.Adapters = []mirror.Adapter{keyAdapter{answers: map[string]keyAnswer{
+			"pool/short.deb": {status: 200, declare: 10},
+			"pool/big.deb":   {status: 200, stream: true},
+			"pool/a.deb":     {status: 200, declare: 4},
+		}}}
+	})
+	e.s.Apply(docOf(keySection()))
+	ir, stop, err := e.s.startInternal("run-1", []transfer.MirrorRouteSource{
+		{Name: "apt", Type: "apt"},
+		{Name: "remote", Type: "apt", Endpoints: []transfer.MirrorEndpoint{endpointOf(t, peer, "s2", true)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if resp, err := http.Get(ir.base + "apt/pool/short.deb"); err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	readSomeAndLeave(t, ir.base+"apt/pool/big.deb")
+	readSomeAndLeave(t, ir.base+"remote/pool/big.deb")
+	do(t, http.MethodGet, ir.base+"apt/pool/a.deb", "", nil)
+	want := []mirror.FetchRecord{{Source: "apt", Key: "pool/a.deb"}}
+	if got := ir.fetched(); !slices.Equal(got, want) {
+		t.Fatalf("records %+v, want %+v", got, want)
 	}
 }

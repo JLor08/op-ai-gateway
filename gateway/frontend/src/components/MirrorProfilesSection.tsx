@@ -63,7 +63,13 @@ export type MirrorProfilesApi = Pick<
 > &
   MirrorPrefillApi;
 
-type DraftSource = { sourceId: string; name: string; type: string; primary: boolean };
+type DraftSource = {
+  sourceId: string;
+  name: string;
+  type: string;
+  primary: boolean;
+  portOffset?: number;
+};
 // A prefill row as the draft holds it: the entry plus a client-side row id,
 // so a row keeps its identity (and its input state) when one before it is
 // removed. The id never leaves the draft (submit sends type and spec only).
@@ -133,6 +139,7 @@ export function MirrorProfilesSection({
       name: s.name,
       type: s.type,
       primary: s.primary,
+      portOffset: s.port_offset,
     }));
     open({
       id: p.id,
@@ -327,6 +334,7 @@ export function MirrorProfilesSection({
                   >
                     <Typography sx={{ flexGrow: 1 }}>
                       {s.name} ({s.type})
+                      {s.portOffset !== undefined && ` ${t.mirrorProfilePortOffset(s.portOffset)}`}
                     </Typography>
                     {primaryOf.includes(s.type) && (
                       <FormControlLabel
@@ -412,6 +420,7 @@ export function MirrorProfilesSection({
                     idPrefix={`mirror-profile-prefill-${i}`}
                     type={e.type}
                     spec={e.spec}
+                    target={draft.target}
                     onChange={(spec) => setEntry(draft, i, { ...e, spec })}
                     t={t}
                   />

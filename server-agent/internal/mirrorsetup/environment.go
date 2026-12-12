@@ -177,58 +177,99 @@ func (s *setup) readEnvironment(dst string) (fi os.FileInfo, old []byte, ok bool
 	return fi, old, err == nil, err
 }
 
-// copyFile copies src to a new root-only file dst.
+// copyFile copies src to a new root-only file dst. A failed copy removes
+// dst again: a partial backup would later be kept as "the earlier file".
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+	return createRootOnly(dst, func(out *os.File) error {
+		_, err := io.Copy(out, in)
+		return err
+	})
+}
+
+// writeNewFile writes content to a new root-only file dst, removed again
+// when the write fails.
+func writeNewFile(dst string, content []byte) error {
+	return createRootOnly(dst, func(out *os.File) error {
+		_, err := out.Write(content)
+		return err
+	})
+}
+
+// createRootOnly creates dst (0600, never replacing a file there), fills it
+// with fill and fsyncs it; on any failure the file it created goes again.
+func createRootOnly(dst string, fill func(*os.File) error) error {
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
+	if err := errors.Join(fill(out), out.Sync(), out.Close()); err != nil {
+		_ = os.Remove(dst)
 		return err
 	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
+	return nil
 }
 
-// replaceEnvironment atomically replaces /etc/environment with content (a
-// temp file in /etc, fsynced, renamed), keeping the mode, uid and gid of the
-// file it replaces (fi, nil for none: 0644, root).
+// replaceEnvironment atomically replaces /etc/environment with content,
+// keeping the mode, uid and gid of the file it replaces (fi, nil for none:
+// 0644, root).
 func (s *setup) replaceEnvironment(content string, fi os.FileInfo) error {
-	dir := path.Dir(environmentPath)
-	if _, err := s.ensureDir(dir, systemDirMode, false); err != nil {
+	return s.replaceFile(environmentPath, content, fi, environmentMode)
+}
+
+// replaceExisting is replaceFile for a file that exists (fi), which keeps
+// its own mode.
+func (s *setup) replaceExisting(hostPath, content string, fi os.FileInfo) error {
+	return s.replaceFile(hostPath, content, fi, fi.Mode().Perm())
+}
+
+// replaceFile atomically replaces the file at hostPath with content (a temp
+// file in its directory, fsynced, renamed), keeping the mode, uid and gid of
+// the file it replaces (fi; nil for none: mode, root).
+func (s *setup) replaceFile(hostPath, content string, fi os.FileInfo, mode os.FileMode) error {
+	if _, err := s.ensureDir(path.Dir(hostPath), systemDirMode, false); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(s.abs(dir), ".environment.tmp-*")
+	name, err := s.writeTemp(hostPath, content, fi, mode)
 	if err != nil {
 		return err
 	}
-	name := tmp.Name()
 	defer func() { _ = os.Remove(name) }()
+	return renameFile(name, s.abs(hostPath))
+}
+
+// renameFile is os.Rename; a test replaces it to make the replacement of a
+// file fail (a full disk, a read-only remount).
+var renameFile = os.Rename
+
+// writeTemp writes content to a new temp file next to hostPath (fsynced)
+// with the mode, uid and gid of fi (nil: mode, root) and returns its name;
+// the caller removes it (a failed write removes it itself).
+func (s *setup) writeTemp(hostPath, content string, fi os.FileInfo, mode os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(s.abs(path.Dir(hostPath)), "."+path.Base(hostPath)+".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	name := tmp.Name()
 	_, werr := tmp.WriteString(content)
 	serr := tmp.Sync()
-	if err := errors.Join(werr, serr, tmp.Close()); err != nil {
-		return err
-	}
-	mode := os.FileMode(environmentMode)
-	if fi != nil {
+	err = errors.Join(werr, serr, tmp.Close())
+	if err == nil && fi != nil {
 		mode = fi.Mode().Perm()
-		if err := chownAs(name, fi); err != nil {
-			return err
-		}
+		err = chownAs(name, fi)
 	}
-	if err := os.Chmod(name, mode); err != nil {
-		return err
+	if err == nil {
+		err = os.Chmod(name, mode)
 	}
-	return os.Rename(name, s.abs(environmentPath))
+	if err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 // restoreEnvironment deletes the block from /etc/environment (every other
@@ -250,14 +291,22 @@ func (s *setup) restoreEnvironment(e envEntry) error {
 			return err
 		}
 	}
-	if e.Backup == "" {
+	return s.dropBackup(environmentPath, e.Backup, found, "mirror block")
+}
+
+// dropBackup deletes the backup of the file at hostPath after its restore
+// (found: the restore found what mirror-setup had added). Without that the
+// backup is kept when the file differs from it (what stands for the
+// operator's own edit). No backup ("") is fine, and so is a missing one.
+func (s *setup) dropBackup(hostPath, backup string, found bool, what string) error {
+	if backup == "" {
 		return nil
 	}
-	if !found && s.backupDiffers(e.Backup, dst) {
-		s.say("kept the earlier %s at %s (no mirror block found in %s)", environmentPath, e.Backup, environmentPath)
+	if !found && s.backupDiffers(backup, s.abs(hostPath)) {
+		s.say("kept the earlier %s at %s (no %s found in %s)", hostPath, backup, what, hostPath)
 		return nil
 	}
-	if err := os.Remove(s.abs(e.Backup)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(s.abs(backup)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

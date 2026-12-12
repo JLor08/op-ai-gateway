@@ -145,8 +145,10 @@ func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
 			seeded: []string{"created_at", "id", "name", "target_json", "updated_at"},
 		},
 		"mirror_profile_sources": {
-			bools:  []string{"primary_source"},
-			seeded: []string{"position", "profile_id", "source_id"},
+			bools: []string{"primary_source"},
+			// port_offset (migration 135) is seeded with 0, -1 and 3 by
+			// TestMirrorProfileSourcePortOffsetRoundTrip.
+			seeded: []string{"port_offset", "position", "profile_id", "source_id"},
 		},
 		"mirror_prefill_entries": {
 			seeded: []string{"position", "profile_id", "spec", "type"},

@@ -16,9 +16,10 @@ import (
 // creates. primary_source lives on mirror_profile_sources, not on
 // mirror_sources: the default pypi index is a per-profile choice.
 var mirrorMigration133Columns = map[string][]string{
-	"mirror_sources":          {"config_json", "created_at", "id", "name", "redirect_hosts_json", "sync", "type", "updated_at", "variant_group"},
-	"mirror_profiles":         {"created_at", "id", "name", "target_json", "updated_at"},
-	"mirror_profile_sources":  {"position", "primary_source", "profile_id", "source_id"},
+	"mirror_sources":  {"config_json", "created_at", "id", "name", "redirect_hosts_json", "sync", "type", "updated_at", "variant_group"},
+	"mirror_profiles": {"created_at", "id", "name", "target_json", "updated_at"},
+	// port_offset arrives with migration 135 (the test migrates to head).
+	"mirror_profile_sources":  {"port_offset", "position", "primary_source", "profile_id", "source_id"},
 	"mirror_prefill_entries":  {"position", "profile_id", "spec", "type"},
 	"storage_mirror_settings": {"internet", "max_bytes", "retention", "server_id", "updated_at"},
 	"storage_mirror_sources":  {"credential_env", "priority", "server_id", "source_id"},

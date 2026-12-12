@@ -10,10 +10,12 @@ import (
 	"op-ai-server-agent/internal/config"
 	"op-ai-server-agent/internal/install"
 	"op-ai-server-agent/internal/mirror"
+	"op-ai-server-agent/internal/mirror/apt"
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"op-ai-server-agent/internal/mirror/files"
 	"op-ai-server-agent/internal/mirror/forward"
 	"op-ai-server-agent/internal/mirror/huggingface"
+	"op-ai-server-agent/internal/mirror/oci"
 	"op-ai-server-agent/internal/mirror/prefill"
 	"op-ai-server-agent/internal/mirror/pypi"
 	"op-ai-server-agent/internal/mirror/serve"
@@ -31,8 +33,9 @@ import (
 const mirrorSetupStatePath = "/etc/op-ai-mirror/state.json"
 
 // newMirrorService builds the storage-side mirror (mirror_dir): the pypi,
-// files and huggingface adapters, the prefill runner with the operator's
-// uv, and peer TLS that verifies another storage listener against the
+// files, huggingface, apt and oci adapters, the prefill runner with the
+// operator's uv and apt-get (apt-get counts only on a Debian-family host,
+// both sides asking the one os-release check), and peer TLS that verifies another storage listener against the
 // agent's live trust roots (the service keeps one config per server name,
 // so it must follow a CA rotation by itself). The effective internet switch
 // is combined with the document's flag inside the service.
@@ -42,9 +45,15 @@ func newMirrorService(cfg config.Config, roots *trust.Store) (*serve.Service, er
 		AllowInternet: cfg.MirrorAllowInternet,
 		LocalMax:      cfg.MirrorMaxBytes,
 		ToolUV:        cfg.MirrorToolUV,
-		Adapters:      []mirror.Adapter{pypi.New(), files.New(), huggingface.New()},
+		ToolAptGet:    cfg.MirrorToolAptGet,
+		DebianFamily:  mirror.DebianFamily,
+		Adapters:      []mirror.Adapter{pypi.New(), files.New(), huggingface.New(), apt.New(), oci.New()},
 		PeerTLS:       roots.LiveClientTLSConfig,
-		Prefill:       prefill.New(prefill.Options{UV: cfg.MirrorToolUV}),
+		Prefill: prefill.New(prefill.Options{
+			UV:           cfg.MirrorToolUV,
+			AptGet:       cfg.MirrorToolAptGet,
+			DebianFamily: mirror.DebianFamily,
+		}),
 	})
 }
 
@@ -56,9 +65,10 @@ func newMirrorService(cfg config.Config, roots *trust.Store) (*serve.Service, er
 // the configured install roots through their helpers.
 func newMirrorClient(cfg config.Config, goos string, roots *trust.Store, wsl map[string]*install.WSLTarget) *forward.Client {
 	o := forward.Options{
-		Port: cfg.MirrorClientPort,
-		TLS:  roots.LiveClientTLSConfig,
-		WSL:  wslMirrorHelpers(wsl),
+		Port:        cfg.MirrorClientPort,
+		OCIBasePort: cfg.MirrorClientOCIBasePort,
+		TLS:         roots.LiveClientTLSConfig,
+		WSL:         wslMirrorHelpers(wsl),
 	}
 	if goos != "windows" {
 		o.Home = agentHome()

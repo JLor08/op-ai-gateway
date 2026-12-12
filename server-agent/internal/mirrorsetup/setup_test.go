@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"op-ai-server-agent/internal/mirror/clientcfg"
 	"os"
 	"path/filepath"
@@ -20,7 +21,8 @@ import (
 
 var fixedNow = time.Date(2026, 12, 10, 9, 30, 0, 0, time.UTC)
 
-// testOptions is a root, Linux run below a temp root with docker0 present.
+// testOptions is a root, Linux run below a temp root with docker0 present
+// (172.17.0.1).
 func testOptions(t *testing.T) Options {
 	t.Helper()
 	return Options{
@@ -28,7 +30,13 @@ func testOptions(t *testing.T) Options {
 		Euid:      func() int { return 0 },
 		GOOS:      "linux",
 		Interface: func(name string) bool { return name == "docker0" },
-		Now:       func() time.Time { return fixedNow },
+		InterfaceAddr: func(name string) (netip.Addr, bool) {
+			if name != "docker0" {
+				return netip.Addr{}, false
+			}
+			return netip.MustParseAddr("172.17.0.1"), true
+		},
+		Now: func() time.Time { return fixedNow },
 	}
 }
 
@@ -109,26 +117,6 @@ func TestSetupRefusesNonLinux(t *testing.T) {
 			t.Fatalf("%s: err = %v, want the Linux-only refusal with exit 1", goos, err)
 		}
 		absent(t, rooted(o, statePath))
-	}
-}
-
-func TestSetupRefusesLaterPhaseFlags(t *testing.T) {
-	cases := map[string][]string{
-		"apt":                    {"--apt", "ubuntu"},
-		"oci":                    {"--oci=dockerhub"},
-		"docker":                 {"--docker"},
-		"exclusive":              {"-exclusive"},
-		"apt-ignore-valid-until": {"--system-tools", "--apt-ignore-valid-until"},
-	}
-	for flag, args := range cases {
-		o := testOptions(t)
-		err := Run(o, args, io.Discard)
-		want := "mirror-setup: --" + flag + " is not supported by this agent version"
-		if err == nil || err.Error() != want || exitCode(t, err) != 2 {
-			t.Fatalf("%v: err = %v, want %q with exit 2", args, err, want)
-		}
-		absent(t, rooted(o, statePath))
-		absent(t, rooted(o, pipConfPath))
 	}
 }
 
@@ -364,10 +352,10 @@ func TestSetupRefusesAStateNamingForeignPaths(t *testing.T) {
 
 func TestMainPrintsTheMessageAndExitCode(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if code := Main([]string{"--docker"}, &stdout, &stderr); code != 2 {
+	if code := Main([]string{"--docker", "dockerhub"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("exit %d, want 2", code)
 	}
-	if got := stderr.String(); got != "mirror-setup: --docker is not supported by this agent version\n" {
+	if got := stderr.String(); got != "mirror-setup: --docker needs --oci\n" {
 		t.Fatalf("stderr = %q", got)
 	}
 }
@@ -923,19 +911,19 @@ func TestHFRemoveDropsIdenticalBackupWithoutBlock(t *testing.T) {
 	absent(t, rooted(o, "/etc/op-ai-mirror/backup/environment"))
 }
 
-// TestReadStateVersions: a state of version 1 or 2 is read (and removed); a
-// later version is not a setup state of this agent.
+// TestReadStateVersions: a state of version 1, 2 or 3 is read (and
+// removed); a later version is not a setup state of this agent.
 func TestReadStateVersions(t *testing.T) {
-	for _, v := range []int{1, 2} {
+	for _, v := range []int{1, 2, 3} {
 		o := testOptions(t)
 		raw, _ := json.Marshal(map[string]any{"version": v, "port": 7480, "files": []any{}, "environment": map[string]any{"backup": "/etc/op-ai-mirror/backup/environment"}})
 		writeFile(t, rooted(o, statePath), raw, 0o644)
 		mustRun(t, o, "--remove")
 	}
 	o := testOptions(t)
-	writeFile(t, rooted(o, statePath), []byte(`{"version":3,"port":7480,"files":[]}`), 0o644)
+	writeFile(t, rooted(o, statePath), []byte(`{"version":4,"port":7480,"files":[]}`), 0o644)
 	if err := Run(o, []string{"--remove"}, io.Discard); err == nil || !strings.Contains(err.Error(), "not a setup state of this agent") {
-		t.Fatalf("version 3: err = %v, want a refusal", err)
+		t.Fatalf("version 4: err = %v, want a refusal", err)
 	}
 }
 

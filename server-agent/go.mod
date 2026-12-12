@@ -6,6 +6,7 @@ require (
 	github.com/coder/websocket v1.8.15
 	github.com/donyori/gogo v0.13.1
 	github.com/shirou/gopsutil/v4 v4.26.6
+	github.com/ulikunitz/xz v0.5.18
 	github.com/yusufpapurcu/wmi v1.2.4
 	golang.org/x/sys v0.47.0
 	golang.org/x/tools v0.49.0

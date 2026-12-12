@@ -212,3 +212,81 @@ func TestHFKeepsEnvironmentOwner(t *testing.T) {
 		t.Fatalf("owner = %d:%d, want 12345:23456", st.Uid, st.Gid)
 	}
 }
+
+// TestAptExclusiveKeepsOwnerAndMode: a 0640 root:adm sources file keeps its
+// mode and owner when --exclusive edits it and when --remove restores it.
+func TestAptExclusiveKeepsOwnerAndMode(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown")
+	}
+	const admGID = 4
+	o := testOptions(t)
+	p := rooted(o, ubuntuSourcesPath)
+	writeFile(t, p, []byte(ubuntuSources), 0o640)
+	// writeFile's mode is masked by the umask; set it exactly.
+	if err := os.Chmod(p, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(p, 0, admGID); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when, want string) {
+		t.Helper()
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o640 {
+			t.Errorf("%s: mode = %v, want 0640", when, fi.Mode().Perm())
+		}
+		if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != admGID {
+			t.Errorf("%s: owner = %d:%d, want 0:%d", when, st.Uid, st.Gid, admGID)
+		}
+		if got := string(readFile(t, p)); got != want {
+			t.Errorf("%s: content =\n%s\nwant\n%s", when, got, want)
+		}
+	}
+	mustRun(t, o, "--apt", ubuntuArgs, "--exclusive")
+	check("after --exclusive", exclusiveUbuntuSources())
+	mustRun(t, o, "--remove")
+	check("after --remove", ubuntuSources)
+}
+
+// TestDockerKeepsOwnerAndMode: a 0600 root:root daemon.json keeps its mode
+// and owner when mirror-setup adds the mirror and when --remove takes it out
+// again.
+func TestDockerKeepsOwnerAndMode(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown")
+	}
+	o := testOptions(t)
+	p := rooted(o, daemonJSONPath)
+	writeFile(t, p, []byte(daemonWithMirror), 0o600)
+	// writeFile's mode is masked by the umask; set it exactly.
+	if err := os.Chmod(p, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(p, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string) {
+		t.Helper()
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s: mode = %v, want 0600", when, fi.Mode().Perm())
+		}
+		if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 || st.Gid != 0 {
+			t.Errorf("%s: owner = %d:%d, want 0:0", when, st.Uid, st.Gid)
+		}
+	}
+	mustRun(t, o, "--containers", "--oci", ociArg, "--docker", "dockerhub")
+	check("after the setup")
+	mustRun(t, o, "--remove")
+	check("after --remove")
+	if got := string(readFile(t, p)); got != daemonWithMirror {
+		t.Errorf("content after --remove = %q", got)
+	}
+}

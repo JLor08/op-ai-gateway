@@ -35,7 +35,23 @@ type Source struct {
 	// AllowUnverified lets ArtifactUnverified store content without a
 	// published hash (set from the adapter type's Unverified descriptor).
 	AllowUnverified bool
+	// UpstreamHeaders, when set, is called for every request to the base host
+	// (the first request and any redirect hop back to it), after the
+	// credential is set; it adds the call's headers (Accept, Authorization
+	// with a pull token). Never called for another host.
+	UpstreamHeaders func(h http.Header)
+	// CredentialScheme: "" sends the CredentialEnv value as "Bearer <v>";
+	// CredentialBasic sends a "user:token" value as "Basic base64(v)" (a value
+	// without ':' sends nothing and warns once per variable).
+	CredentialScheme string
+	// NoRedirects makes the fetcher refuse to follow any redirect (the
+	// answer is an ErrUpstream): for a token endpoint, which is never
+	// followed anywhere.
+	NoRedirects bool
 }
+
+// CredentialBasic is the CredentialScheme of a "user:token" credential.
+const CredentialBasic = "basic"
 
 // BaseHost returns the normalized host of the source's base URL: lower case,
 // with a default :443 port dropped. The base URL must be https.
@@ -50,12 +66,12 @@ func (s Source) BaseHost() (string, error) {
 	if u.Scheme != "https" || u.Hostname() == "" {
 		return "", errors.New("mirror: base URL must be an https URL with a host")
 	}
-	return normalizeHost(u.Host), nil
+	return NormalizeHost(u.Host), nil
 }
 
-// normalizeHost lower-cases a URL host and drops a default :443 port, so
+// NormalizeHost lower-cases a URL host and drops a default :443 port, so
 // "Hub.Example:443" and "hub.example" compare equal.
-func normalizeHost(h string) string {
+func NormalizeHost(h string) string {
 	return strings.TrimSuffix(strings.ToLower(h), ":443")
 }
 
@@ -68,6 +84,12 @@ type Adapter interface {
 	// Handler serves the paths below /<source>/ (the prefix is stripped).
 	Handler(env Env) http.Handler
 }
+
+// FetchRecord is one fetch a prefill run's internal endpoint answered 200:
+// the source, the holder (the X-OP-Mirror-Holder value it sent, "" for this
+// server's store) and the store key served (the answer's X-OP-Mirror-Key,
+// else the decoded path below the source).
+type FetchRecord struct{ Source, Holder, Key string }
 
 // Env is what an adapter's handler works with: the source, the shared cache
 // and the origin to record for fetched artifacts and metadata documents.
@@ -113,6 +135,21 @@ func (e Env) MetaFresh(ctx context.Context, key, upstreamURL string, h http.Head
 	return e.Cache.meta(ctx, metaRequest{src: e.Source, key: key, url: upstreamURL, h: h, ttl: ttl, transform: transform, origin: e.Origin})
 }
 
+// PutArtifact stores body as the KindArtifact entry of key with the env's
+// origin, after checking its SHA-256 against sha256Hex (a mismatch is
+// store.ErrIntegrity and nothing is stored; an empty or malformed hash is
+// ErrIntegrityUnknown, and upper-case hex is accepted). A key already stored returns
+// that entry unchanged: the first commit of an artifact wins.
+func (e Env) PutArtifact(key string, body []byte, sha256Hex string, meta map[string]string) (store.Entry, error) {
+	return e.Cache.putArtifact(e.Source.Name, key, body, sha256Hex, meta, e.Origin)
+}
+
+// Find returns the stored entries of the env's source whose key starts with
+// prefix and ends with suffix, sorted by key, at most limit of them.
+func (e Env) Find(prefix, suffix string, limit int) []store.Entry {
+	return e.Cache.st.Find(e.Source.Name, prefix, suffix, limit)
+}
+
 // Held returns the stored entry of key without reading its body -- for an
 // adapter that keeps what it parsed from the body and only needs to know the
 // entry is still the one it parsed -- touching it for retention and
@@ -121,6 +158,15 @@ func (e Env) MetaFresh(ctx context.Context, key, upstreamURL string, h http.Head
 // (NewPeerCache with refetchMeta), so the caller goes through Meta.
 func (e Env) Held(key string) (store.Entry, bool) {
 	return e.Cache.held(e.Source.Name, key, e.Origin)
+}
+
+// Stored returns the entry of key as the local store holds it, on every
+// cache -- also on a peer cache with refetchMeta, where Held is always false
+// -- without touching it. It is for an adapter that must see what is already
+// stored locally whatever the cache's metadata mode: the apt pool lookup on
+// a fill's refetch handler reads the Packages files the fill wrote.
+func (e Env) Stored(key string) (store.Entry, bool) {
+	return e.Cache.st.Lookup(e.Source.Name, key)
 }
 
 // maxBaseLen bounds a base URL taken from a request header.
