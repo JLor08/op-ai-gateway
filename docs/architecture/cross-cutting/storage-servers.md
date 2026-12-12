@@ -318,6 +318,18 @@ Agent side:
   root. Go's `filepath.Clean("C:")` is the drive-relative `C:.`, which
   contains no absolute path, so the match uses plain string rules
   (`LongestMountPointFor`) that are tested with Windows inputs on every host.
+- The mount table is the whole table (`diskspace.Partitions`, gopsutil with
+  `all = true`), not gopsutil's physical-only view. On Linux that view drops
+  every `nodev` filesystem (overlay, tmpfs, NFS, CIFS, FUSE) and every bind
+  mount. A container's overlay root and its volumes (binds) then went
+  unresolved, and a directory on a tmpfs, network or bind mount on a host
+  was attributed to the block-device mount beneath it, for telemetry and for
+  the space reservations alike. Pseudo filesystems in the table (`/proc`,
+  `/sys`) are harmless: no configured directory lies beneath them.
+- I/O counters (read/write) belong only to a block device: a partition whose
+  device is not under `/dev/` (or a drive on Windows) carries none, so an NFS
+  or CIFS source such as `nas:/export/sda` never borrows the counters of a
+  local disk with the same base name.
 - A directory whose volume cannot be resolved is reported as
   `volume = "unresolved:<kind>"`, one entry per kind, without I/O counters (read/write). The
   portal shows it as unknown rather than guessing.

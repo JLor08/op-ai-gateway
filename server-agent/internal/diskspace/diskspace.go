@@ -134,10 +134,22 @@ func windowsMountKey(s string) string {
 	return pathpkg.Clean(strings.ToLower(strings.ReplaceAll(s, `\`, "/")))
 }
 
+// Partitions returns the mount table that directories are resolved against
+// (with LongestMountPoint): every mount, not only the block-device ones.
+// gopsutil's "physical only" table drops on Linux each "nodev" filesystem
+// (overlay, tmpfs, NFS, CIFS, FUSE) and each bind mount. The longest mount
+// point containing a directory is the filesystem holding it whatever its
+// kind, so filtering only loses answers: a container's overlay root and its
+// bind-mounted volumes went unresolved, and a directory on a tmpfs, network
+// or bind mount was attributed to the block-device mount beneath it.
+func Partitions() ([]disk.PartitionStat, error) {
+	return disk.Partitions(true)
+}
+
 // Injectable for tests.
 var (
 	partitionsFn = func() ([]string, error) {
-		parts, err := disk.Partitions(false)
+		parts, err := Partitions()
 		mounts := make([]string, 0, len(parts))
 		for _, p := range parts {
 			mounts = append(mounts, p.Mountpoint)

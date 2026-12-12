@@ -42,7 +42,7 @@ type gopsutilDiskSource struct{}
 
 func (gopsutilDiskSource) Usage(path string) (*disk.UsageStat, error) { return disk.Usage(path) }
 func (gopsutilDiskSource) Partitions() ([]disk.PartitionStat, error) {
-	return disk.Partitions(false)
+	return diskspace.Partitions()
 }
 
 func (gopsutilDiskSource) IOCounters() (map[string]disk.IOCountersStat, error) {
@@ -138,7 +138,7 @@ func (c *diskCollector) Collect(ctx context.Context, dirs []DiskDir) []sample.Di
 			continue
 		}
 		entry := sample.Disk{Volume: volume, Dirs: []string{d.Kind}, TotalBytes: usage.Total, FreeBytes: usage.Free}
-		if st, found := counters.get(ctx)[deviceKey(part.Device)]; found {
+		if st, found := counters.forDevice(ctx, part.Device); found {
 			r, w := st.ReadBytes, st.WriteBytes
 			entry.ReadBytes, entry.WriteBytes = &r, &w
 		}
@@ -179,6 +179,17 @@ func (l *lazyIOCounters) get(ctx context.Context) map[string]disk.IOCountersStat
 		l.counters, l.loaded = counters, true
 	}
 	return l.counters
+}
+
+// forDevice returns the I/O counters of a partition's device. Only a block
+// device has them: an overlay, tmpfs or network source (nas:/export/sda,
+// //nas/sda) is never matched, though its base name may equal a disk's.
+func (l *lazyIOCounters) forDevice(ctx context.Context, device string) (disk.IOCountersStat, bool) {
+	if !windowsPaths && !strings.HasPrefix(device, "/dev/") {
+		return disk.IOCountersStat{}, false
+	}
+	st, found := l.get(ctx)[deviceKey(device)]
+	return st, found
 }
 
 func (c *diskCollector) cachedPartitions(ctx context.Context) []disk.PartitionStat {

@@ -212,6 +212,55 @@ func TestDiskCollectorCountersAbsentWhenDeviceUnknown(t *testing.T) {
 	}
 }
 
+// The mount table holds network, tmpfs and overlay mounts too. Each resolves
+// as its own volume, but only a block device carries I/O counters: an NFS or
+// CIFS source whose base name equals a disk's ("sda") must not borrow them.
+func TestDiskCollectorNonBlockMountsHaveNoCounters(t *testing.T) {
+	src := &fakeDiskSource{
+		usage: map[string]*disk.UsageStat{
+			"/srv/a":            {Total: 100, Free: 50},
+			"/mnt/nfs/models":   {Total: 200, Free: 80},
+			"/mnt/cifs/models":  {Total: 300, Free: 90},
+			"/run/scratch/jobs": {Total: 10, Free: 9},
+		},
+		partitions: []disk.PartitionStat{
+			{Device: "overlay", Mountpoint: "/", Fstype: "overlay"},
+			{Device: "/dev/sda1", Mountpoint: "/srv", Fstype: "ext4"},
+			{Device: "nas:/export/sda", Mountpoint: "/mnt/nfs", Fstype: "nfs4"},
+			{Device: "//nas/sda", Mountpoint: "/mnt/cifs", Fstype: "cifs"},
+			{Device: "tmpfs", Mountpoint: "/run/scratch", Fstype: "tmpfs"},
+		},
+		counters: map[string]disk.IOCountersStat{
+			"sda":     {ReadBytes: 1, WriteBytes: 2},
+			"sda1":    {ReadBytes: 3, WriteBytes: 4},
+			"overlay": {ReadBytes: 5, WriteBytes: 6},
+			"tmpfs":   {ReadBytes: 7, WriteBytes: 8},
+		},
+	}
+	got := newDiskCollector(src).Collect(context.Background(), []sample.DiskDir{
+		{Kind: "storage_models", Path: "/srv/a"},
+		{Kind: "nfs_models", Path: "/mnt/nfs/models"},
+		{Kind: "cifs_models", Path: "/mnt/cifs/models"},
+		{Kind: "scratch", Path: "/run/scratch/jobs"},
+	})
+	if len(got) != 4 {
+		t.Fatalf("disks = %+v", got)
+	}
+	for i, want := range []string{"/srv", "/mnt/nfs", "/mnt/cifs", "/run/scratch"} {
+		if got[i].Volume != want {
+			t.Errorf("disk %d volume = %q, want %q", i, got[i].Volume, want)
+		}
+	}
+	if got[0].ReadBytes == nil || *got[0].ReadBytes != 3 || *got[0].WriteBytes != 4 {
+		t.Errorf("block device must carry its counters: %+v", got[0])
+	}
+	for _, d := range got[1:] {
+		if d.ReadBytes != nil || d.WriteBytes != nil {
+			t.Errorf("non-block mount %s must have no counters: read %v write %v", d.Volume, d.ReadBytes, d.WriteBytes)
+		}
+	}
+}
+
 func TestDiskCollectorReal(t *testing.T) {
 	dir := t.TempDir()
 	got := NewDiskCollector().Collect(context.Background(), []sample.DiskDir{{Kind: "storage_models", Path: dir}})
