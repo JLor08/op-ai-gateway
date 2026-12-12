@@ -52,7 +52,7 @@ var pypiPaths = []string{pipConfPath, uvTomlPath}
 
 // trackedDirs are the system directories whose creation a state records
 // (and the only ones it may name): /etc itself is never mirror-setup's.
-var trackedDirs = []string{path.Dir(uvTomlPath), aptSourcesDir}
+var trackedDirs = []string{path.Dir(uvTomlPath), aptSourcesDir, dockerDir}
 
 const (
 	// stateVersion is a state without the /etc/environment block;
@@ -203,7 +203,8 @@ type state struct {
 	// one).
 	Environment *envEntry `json:"environment,omitempty"`
 	// CreatedDirs are the system directories mirror-setup created for its
-	// files (only /etc/uv), removed again when empty on restore. Absent in
+	// files (of trackedDirs: /etc/uv, /etc/apt/sources.list.d, /etc/docker),
+	// removed again when empty on restore. Absent in
 	// states of earlier runs.
 	CreatedDirs []string `json:"created_dirs,omitempty"`
 	// Apt is the --apt record (absent without --apt).
@@ -214,7 +215,18 @@ type state struct {
 	OCI        []ociPort    `json:"oci,omitempty"`
 	Docker     string       `json:"docker,omitempty"`
 	DockerFile *dockerState `json:"docker_file,omitempty"`
-	At         string       `json:"at"`
+	// Incomplete marks a state whose description (port, flags, sources) the
+	// host does not fully have: every state written while a run is under
+	// way -- restore's journal before its first change, a failed restore's
+	// remaining entries, each of apply's journal writes, the final state of
+	// a failed apply -- carries it, and only the final state of a
+	// successful apply goes without it. So a run that failed or was killed
+	// part way never reads as set up: the agent's setup status reads such a
+	// state as outdated, never current, whatever its description says. An
+	// older agent ignores the field (a plain json.Unmarshal), so it needs no
+	// new state version.
+	Incomplete bool   `json:"incomplete,omitempty"`
+	At         string `json:"at"`
 }
 
 // fileEntry is one file mirror-setup wrote and, when the operator had one
@@ -539,7 +551,24 @@ func validBackup(backup string) bool {
 // failed re-enable (a full disk, a read-only remount) keeps the twin, so
 // the host's apt never loses the mirrored repositories (apply's order in
 // reverse: a failure leaves duplicates, which apt tolerates, never a gap).
+//
+// What can be refused before anything changes is checked first
+// (checkRestore): a daemon.json that is no longer a plain JSON object fails
+// the run with no file and no state touched, instead of after the twin,
+// the files and the /etc/environment block are already gone. Then, before
+// the first change, the state is journaled with Incomplete set, so a run
+// killed part way reads outdated rather than current; a failure part way
+// (an I/O error) writes the remaining entries, still Incomplete.
 func (s *setup) restore(prev *state) error {
+	if err := s.checkRestore(prev); err != nil {
+		return opErr("restore the previous setup", err)
+	}
+	if !prev.Incomplete {
+		prev.Incomplete = true
+		if err := s.writeState(prev, false); err != nil {
+			return opErr(writeStateWhat, err)
+		}
+	}
 	var errs []error
 	if prev.Apt != nil {
 		errs = append(errs, s.restoreApt(prev.Apt)...)
@@ -575,6 +604,22 @@ func (s *setup) restore(prev *state) error {
 		errs = append(errs, err)
 	}
 	return opErr("restore the previous setup", errors.Join(errs...))
+}
+
+// checkRestore checks, before restore changes anything, the preconditions
+// a restore step would otherwise only find part way: the paths are
+// validated already (state.validate, when the state is read), and the one
+// content a step refuses is daemon.json's (restoreDocker needs a plain JSON
+// object, daemonToStrip). The other steps refuse no content: a file without
+// its marker or block is left alone, not an error.
+func (s *setup) checkRestore(prev *state) error {
+	if prev.DockerFile == nil || prev.DockerFile == s.keptDocker {
+		return nil
+	}
+	if _, _, err := s.daemonToStrip(); err != nil {
+		return fmt.Errorf("%w; nothing was changed: repair it and run again", err)
+	}
+	return nil
 }
 
 // removeCreatedDirs removes the directories a run created, each only when
@@ -720,12 +765,13 @@ func (s *setup) finishRemove(had bool) error {
 // Each file is journaled in the state before it is touched (writeManaged),
 // so whatever happens afterwards -- a failed write, a failed final state, a
 // killed process -- the state names every change and --remove (or the next
-// run) can undo it.
+// run) can undo it. Every journal write carries Incomplete, and so does the
+// final state when a change failed: only a successful apply clears it.
 func (s *setup) apply(f flags) error {
 	st := &state{
 		Version: stateVersion, Port: f.port, SystemTools: f.systemTools, Containers: f.containers,
 		PyPI: f.pypi, PyPIExtra: f.pypiExtra, HF: f.hf, Files: []fileEntry{},
-		OCI: f.oci, Docker: f.docker,
+		OCI: f.oci, Docker: f.docker, Incomplete: true,
 		// Journaled from the first state write on: the entries stay in
 		// daemon.json throughout.
 		DockerFile: s.keptDocker,
@@ -735,6 +781,7 @@ func (s *setup) apply(f flags) error {
 		st.Apt = &aptState{Requested: f.apt}
 	}
 	err := s.applyChanges(st, f)
+	st.Incomplete = err != nil
 	if serr := s.writeState(st, true); serr != nil {
 		err = errors.Join(err, opErr(writeStateWhat, serr))
 	}

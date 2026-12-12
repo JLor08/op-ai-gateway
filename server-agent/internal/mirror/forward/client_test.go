@@ -568,6 +568,13 @@ func TestClientSetupStatus(t *testing.T) {
 	if row := setupRow(c.Caps(), TargetNative); row.State != setupCurrent || row.Port != port || !row.SystemTools || row.Containers {
 		t.Fatalf("current state: %+v", row)
 	}
+	// A state a failed restore left behind (incomplete) is outdated even
+	// though every recorded field still matches the document: the restore
+	// already took parts of that setup away.
+	write(`{"version":1,"port":` + p + `,"system_tools":true,"containers":false,"pypi":"pypi","pypi_extra":["pytorch-cu128"],"files":[],"incomplete":true,"at":"2026-12-10T12:00:00Z"}`)
+	if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated || row.Port != port || !row.SystemTools {
+		t.Fatalf("incomplete state: %+v, want outdated", row)
+	}
 	write(`{"version":1,"port":7481}`)
 	if row := setupRow(c.Caps(), TargetNative); row.State != setupOutdated || row.Port != 7481 {
 		t.Fatalf("other port: %+v, want outdated", row)
@@ -620,6 +627,8 @@ func TestClientSetupStatus(t *testing.T) {
 		{`{"version":1,"port":1}`, setupOutdated},
 		{`{"version":2,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
 		{`{"version":3,"port":` + strconv.Itoa(port) + `}`, setupCurrent},
+		{`{"version":3,"port":` + strconv.Itoa(port) + `,"incomplete":true}`, setupOutdated},
+		{`{"version":3,"port":` + strconv.Itoa(port) + `,"incomplete":false}`, setupCurrent},
 		{`{"version":4,"port":` + strconv.Itoa(port) + `}`, setupUnknown},
 		{`[1]`, setupUnknown},
 	} {
@@ -1273,5 +1282,28 @@ func TestSetupIgnoresOCIBindState(t *testing.T) {
 	}
 	if row := setupRow(caps, TargetNative); row.State != setupCurrent {
 		t.Fatalf("setup with a bind-failed port: %+v, want current", row)
+	}
+}
+
+// TestSetupStatusIncompleteIsOutdated: a state with every description field
+// matching want -- port, container access, pypi, hf, apt, oci and Docker --
+// is current, and the same state marked incomplete (a restore failed part
+// way) is outdated.
+func TestSetupStatusIncompleteIsOutdated(t *testing.T) {
+	want := setupWant{
+		Port: 7480, Known: true, Primary: "pypi", Extras: []string{"pytorch-cu128"}, Containers: true, HF: "hf",
+		Apt:    []setupApt{{Name: "ubuntu", URL: "https://archive.ubuntu.com/ubuntu/"}},
+		OCI:    []setupOCI{{Name: "dockerhub", Port: 7481}},
+		Docker: "dockerhub",
+	}
+	const full = `{"version":3,"port":7480,"system_tools":true,"containers":true,"pypi":"pypi","pypi_extra":["pytorch-cu128"],` +
+		`"hf":"hf","apt":{"requested":[{"name":"ubuntu","url":"https://archive.ubuntu.com/ubuntu/"}]},` +
+		`"oci":[{"name":"dockerhub","port":7481}],"docker":"dockerhub"`
+	if row := setupStatus(TargetNative, "/bin/agent", []byte(full+`}`), want, setupFlags()); row.State != setupCurrent {
+		t.Fatalf("complete state: %+v, want current", row)
+	}
+	row := setupStatus(TargetNative, "/bin/agent", []byte(full+`,"incomplete":true}`), want, setupFlags())
+	if row.State != setupOutdated || row.Port != 7480 || !row.SystemTools || !row.Containers {
+		t.Fatalf("incomplete state: %+v, want outdated with the recorded port and flags", row)
 	}
 }

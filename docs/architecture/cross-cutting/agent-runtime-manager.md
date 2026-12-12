@@ -7594,6 +7594,17 @@ sends port offsets and client config only to an agent declaring `mirror_oci_port
 the setup flags a target reports, so no upgrade order is needed; an older agent's `mirror-setup`
 refuses a version 3 state ("not a setup state of this agent") instead of restoring part of it.
 
+**`0.32.0` → `0.32.1` (the `mirror-setup` setup status) is PATCH, and one bump for the whole
+branch.** No feature flag and no wire change: `mirror-setup` refuses a `daemon.json` that is no
+longer a plain JSON object before its restore changes any file; every state written while a run
+is under way, and the state of a run that failed, is marked `incomplete`, which the setup status
+reports as `outdated` instead of `current`; a `daemon.json` left unchanged (also when it changed
+during the edit) records neither the Docker Hub source nor the container access its entries were
+for; and a missing `/etc/docker` is created when `docker0` shows Docker is installed (not for the
+Docker snap package), recorded in `created_dirs`. An older agent refuses a state naming
+`/etc/docker` there ("names a directory mirror-setup does not manage") instead of restoring part
+of it ([Storage Mirror §8](storage-mirror.md#8-system-setup-mirror-setup)).
+
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/
 `MessagesMode` (§11.5; [Compatibility & Inference
