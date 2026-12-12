@@ -873,17 +873,20 @@ Usage errors exit 2, other failures 1.
   Only the final state of a successful apply goes without it. An older agent ignores the field, so
   it needs no new state version.
 - The state lives in `/etc/op-ai-mirror/state.json` (mode 0644 in a 0755 directory): port, flags,
-  sources (the pypi primary and extras, the Hugging Face source, the `--apt` list as given with
-  the files `--exclusive` edited, the `--oci` list, the `--docker` source), each written file with
-  its backup, the `/etc/environment` change, the `daemon.json` change, and the directories it
-  created. Each change is journaled in the state **before** it is made, so an interrupted run is
-  undone by the next. **The state version** is 3 when the state records apt, OCI ports, a Docker
-  source or a `daemon.json` change, else 2 when it records the `/etc/environment` block, else 1.
-  This agent (and the client's setup status) reads all three; an older agent refuses a version it
-  does not know ("not a setup state of this agent") instead of restoring only part of it. A state
-  is validated before anything is restored: a file, backup, directory, apt file or Docker entry it
-  names that `mirror-setup` could not have written refuses the run. The recorded sources are what
-  the client's setup status compares with the profile ([§6](#6-client-configuration)).
+  sources (the pypi primary and extras, the Hugging Face source, the `--apt` list as given with the
+  files `--exclusive` edited, the `--oci` list, the `--docker` source), each written file with its
+  backup, the `/etc/environment` change, the `daemon.json` change, and the directories it created.
+  Each change is journaled in the state **before** it is made, so an interrupted run is undone by
+  the next. **The state version** is 3 when the state records apt, OCI ports, a Docker source or a
+  `daemon.json` change, else 2 when it records the `/etc/environment` block, else 1. This agent
+  (and the client's setup status) reads all three; an older agent refuses a version it does not
+  know ("not a setup state of this agent") instead of restoring only part of it. An agent before
+  0.32.1 also refuses a state whose `created_dirs` lists `/etc/docker` ("names a directory
+  mirror-setup does not manage"): to downgrade on such a host, first run `mirror-setup --remove`
+  with the current agent. A state is validated before anything is restored: a file, backup,
+  directory, apt file or Docker entry it names that `mirror-setup` could not have written refuses
+  the run. The recorded sources are what the client's setup status compares with the profile
+  ([§6](#6-client-configuration)).
 - An existing file the operator owns (or a link) is **moved to a backup** in
   `/etc/op-ai-mirror/backup/` (0700) before the managed file is written; while an earlier backup
   is kept, the next one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves the

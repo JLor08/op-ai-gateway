@@ -207,14 +207,23 @@ func (s *setup) applyDocker(st *state, f flags) error {
 // package (snapDockerPath), which reads its own daemon.json, so a file here
 // would make the setup read current while Docker ignores it; nor without
 // docker0 (Docker not installed). Either way, and when /etc/docker is not a
-// directory, the state records no Docker setup (dockerNotConfigured).
+// directory or cannot be looked at (the error is reported as it is), the
+// state records no Docker setup (dockerNotConfigured).
 func (s *setup) dockerDirReady(st *state) (bool, error) {
 	fi, err := os.Stat(s.abs(dockerDir))
 	switch {
 	case err == nil && fi.IsDir():
 		return true, nil
-	case err == nil || !errors.Is(err, os.ErrNotExist):
+	case err == nil:
 		s.say(msgPrefix + dockerDir + " is not a directory; daemon.json not changed")
+	case !errors.Is(err, os.ErrNotExist):
+		// The cause itself (permission denied, a link loop), without the
+		// path below Root the PathError carries.
+		var pe *os.PathError
+		if errors.As(err, &pe) {
+			err = pe.Err
+		}
+		s.say(msgPrefix+"%s: %v; daemon.json not changed", dockerDir, err)
 	case s.exists(snapDockerPath):
 		s.say(msgPrefix + "Docker is the snap package, which reads /var/snap/docker/current/config/daemon.json; not changed")
 	case !s.o.Interface("docker0"):

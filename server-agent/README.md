@@ -1442,16 +1442,18 @@ A usage error exits 2, any other failure 1.
 
 What it guarantees:
 
-- **State and journal.** The setup is recorded in `/etc/op-ai-mirror/state.json` (mode 0644, in
-  a 0755 directory): the port and flags, the sources, each file it wrote or edited with its
-  backup, the `daemon.json` entries it added, and the directories it created. Each change is
-  recorded **before** it is made, and every run first restores what the previous run recorded, so
-  a rerun with other flags, or after an interruption, never stacks changes. A state that records
-  apt, OCI ports or Docker is version 3; an older agent refuses it instead of restoring part of
-  it. A `daemon.json` the restore cannot read as a JSON object fails the run before any file is
-  restored. While a run is under way, and after one that failed (a full disk, a read-only
-  remount), the state is marked `incomplete`; a failed restore keeps what it could not undo in it
-  and applies nothing. Only a run that finishes writes the state without the marker.
+- **State and journal.** The setup is recorded in `/etc/op-ai-mirror/state.json` (mode 0644, in a
+  0755 directory): the port and flags, the sources, each file it wrote or edited with its backup,
+  the `daemon.json` entries it added, and the directories it created. Each change is recorded
+  **before** it is made, and every run first restores what the previous run recorded, so a rerun
+  with other flags, or after an interruption, never stacks changes. A state that records apt, OCI
+  ports or Docker is version 3; an older agent refuses it instead of restoring part of it. An agent
+  before 0.32.1 also refuses a state that records a created `/etc/docker`: to downgrade on such a
+  host, first run `mirror-setup --remove` with the current agent. A `daemon.json` the restore
+  cannot read as a JSON object fails the run before any file is restored. While a run is under way,
+  and after one that failed (a full disk, a read-only remount), the state is marked `incomplete`; a
+  failed restore keeps what it could not undo in it and applies nothing. Only a run that finishes
+  writes the state without the marker.
 - **Backups.** A file the operator owns (or a link) at a target path is moved to
   `/etc/op-ai-mirror/backup/` (mode 0700) before the managed file is written; while an earlier
   backup is kept, a new one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves

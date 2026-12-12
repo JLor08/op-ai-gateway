@@ -375,3 +375,42 @@ func TestDockerCreatesEtcDockerWhenDockerRuns(t *testing.T) {
 	absent(t, rooted(o, dockerDir))
 	absent(t, rooted(o, statePath))
 }
+
+// TestDockerDirUnusable: a file at /etc/docker is reported as "not a
+// directory"; a /etc/docker that cannot be looked at (here a link loop) is
+// reported with its own error, not as "not a directory". Either way
+// nothing is created and the state records no Docker setup.
+func TestDockerDirUnusable(t *testing.T) {
+	args := []string{"--oci", ociArg, "--docker", "dockerhub"}
+	t.Run("file", func(t *testing.T) {
+		o := testOptions(t)
+		writeFile(t, rooted(o, dockerDir), []byte("x"), 0o644)
+		out := mustRun(t, o, args...)
+		if !strings.Contains(out, "mirror-setup: /etc/docker is not a directory; daemon.json not changed") {
+			t.Fatalf("output %q lacks the not-a-directory warning", out)
+		}
+		if st := readState(t, o); st["docker"] != nil {
+			t.Fatalf("state = %v, want no docker source", st)
+		}
+	})
+	t.Run("link loop", func(t *testing.T) {
+		if isWindows() {
+			t.Skip("link loop semantics differ on Windows")
+		}
+		o := testOptions(t)
+		if err := os.MkdirAll(rooted(o, "/etc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("docker", rooted(o, dockerDir)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		out := mustRun(t, o, args...)
+		if strings.Contains(out, "is not a directory") || !strings.Contains(out, "mirror-setup: /etc/docker: ") ||
+			!strings.Contains(out, "; daemon.json not changed") {
+			t.Fatalf("output %q, want the stat error reported as it is", out)
+		}
+		if st := readState(t, o); st["docker"] != nil {
+			t.Fatalf("state = %v, want no docker source", st)
+		}
+	})
+}
