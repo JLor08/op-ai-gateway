@@ -851,27 +851,27 @@ on Linux only, as root only, and never contacts the network.
 | `--apt-ignore-valid-until` | With `--apt`: `Check-Valid-Until: no` on the twins |
 | `--oci NAME=PORT[,NAME=PORT]` | The profile's oci sources and the forwarder port of each (`1024`..`65535`, distinct, not `--port`); repeatable, at most 16 sources. Recorded for the setup status; with `--containers`, each port on the `docker0` IPv4 address goes into `insecure-registries` |
 | `--docker NAME` | The `--oci` source that is Docker Hub's: `http://127.0.0.1:<its port>` is prepended to `registry-mirrors` in `/etc/docker/daemon.json`; needs `--oci` naming it |
-| `--containers` | Record container access (needs `docker0`: "docker0 not found; is Docker installed?"); with `--oci` also its IPv4 address ("docker0 has no IPv4 address; is Docker running?") |
+| `--containers` | Record container access (needs `docker0`: "docker0 not found; is Docker installed?"); with `--oci` also its IPv4 address ("docker0 has no IPv4 address; is Docker running?"), and then recorded only when its `insecure-registries` entries were set up (not when `daemon.json` is left unchanged, see below) |
 | `--remove` | Undo everything recorded; takes no other flag |
 
 Usage errors exit 2, other failures 1.
 
 **The contract:**
 
-- Every run first restores what the previous run recorded, then applies the new flags (the
-  system tools, then apt, then `daemon.json`), so a rerun with other flags never stacks changes.
-  What the restore would refuse is checked **before it changes anything**: a recorded
-  `daemon.json` change whose file is now unreadable, larger than 1 MiB or no longer a JSON object
-  fails the run with every file and the state as they were. **A state marked `incomplete`**
-  describes a setup the host does not fully have, and the client's setup status reads it as
-  `outdated`, never `current` ([§6](#6-client-configuration)). Every state written while a run is
-  under way carries the marker: once the up-front checks pass, the restore journals the previous
-  state with it **before its first change**, so a run killed part way reads outdated; a restore
-  that fails part way (an I/O error: a full disk, a read-only remount) keeps the entries it could
-  not undo in the state, still marked, and applies nothing; and every journal write of the apply
-  carries it, as does the final state of an apply that failed. Only the final state of a
-  successful apply goes without it. An older agent ignores the field, so it needs no new state
-  version.
+- Every run first restores what the previous run recorded, then applies the new flags (the system
+  tools, then apt, then `daemon.json`), so a rerun with other flags never stacks changes. What the
+  restore would refuse is checked **before it changes anything**: a recorded `daemon.json` change
+  whose file is now unreadable, larger than 1 MiB or no longer a JSON object fails the run with
+  every file and the state as they were (the message names the file and says that nothing was
+  changed). **A state marked `incomplete`** describes a setup the host does not fully have, and the
+  client's setup status reads it as `outdated`, never `current` ([§6](#6-client-configuration)).
+  Every state written while a run is under way carries the marker: once the up-front checks pass,
+  the restore journals the previous state with it **before its first change**, so a run killed part
+  way reads outdated; a restore that fails part way (an I/O error: a full disk, a read-only
+  remount) keeps the entries it could not undo in the state, still marked, and applies nothing; and
+  every journal write of the apply carries it, as does the final state of an apply that failed.
+  Only the final state of a successful apply goes without it. An older agent ignores the field, so
+  it needs no new state version.
 - The state lives in `/etc/op-ai-mirror/state.json` (mode 0644 in a 0755 directory): port, flags,
   sources (the pypi primary and extras, the Hugging Face source, the `--apt` list as given with
   the files `--exclusive` edited, the `--oci` list, the `--docker` source), each written file with
@@ -888,10 +888,10 @@ Usage errors exit 2, other failures 1.
   `/etc/op-ai-mirror/backup/` (0700) before the managed file is written; while an earlier backup
   is kept, the next one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves the
   older backup unreferenced in that directory.
-- Directories it creates (`/etc/uv`, `/etc/apt/sources.list.d`) are made world-readable (0755)
-  regardless of the umask, and a parent that other users cannot search is reported as a warning
-  (not for apt, which reads its sources as root). A symlinked `/etc/uv` that points to a directory
-  is followed; links are refused only inside `/etc/op-ai-mirror`.
+- Directories it creates (`/etc/uv`, `/etc/apt/sources.list.d`, `/etc/docker`) are made
+  world-readable (0755) regardless of the umask, and a parent that other users cannot search is
+  reported as a warning (not for apt, which reads its sources as root). A symlinked `/etc/uv` that
+  points to a directory is followed; links are refused only inside `/etc/op-ai-mirror`.
 - **`/etc/environment`** (with `--hf` and `--system-tools`) gets a marked block appended, every
   other line kept byte for byte:
 
@@ -964,8 +964,14 @@ Usage errors exit 2, other failures 1.
   `http://127.0.0.1:<port>` is **prepended** to `registry-mirrors` (the operator's entries stay,
   after it) and `<docker0 address>:<port>` of every `--oci` source appended to
   `insecure-registries`; an entry already there is not added again, and only the strings actually
-  added and the keys created are recorded. The file is left untouched, with a warning, when
-  `/etc/docker` does not exist ("Docker not installed"), or when `daemon.json` is a link, not a
+  added and the keys created are recorded. A missing `/etc/docker` is created (0755, recorded with
+  the directories the run created and removed again when empty) when `docker0` shows that Docker is
+  installed, since `dockerd` does not need the directory and the setup could otherwise never
+  converge; but not when Docker is the snap package (`/snap/docker` exists), which reads
+  `/var/snap/docker/current/config/daemon.json`, so a file in `/etc/docker` would make the setup
+  read current while Docker ignores it. The file is left untouched, with a warning, when
+  `/etc/docker` does not exist and there is no `docker0` ("Docker not installed") or Docker is the
+  snap package, when `/etc/docker` is not a directory, or when `daemon.json` is a link, not a
   regular file, unreadable, larger than 1 MiB, not a JSON object, or holds one of the two keys as
   anything but an array of strings; the state then records no `--docker` source and, when
   `--containers` with `--oci` asked for `insecure-registries` entries, no container access, so the

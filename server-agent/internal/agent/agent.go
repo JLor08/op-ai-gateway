@@ -596,8 +596,10 @@ import (
 // outdated instead of current; and a daemon.json left unchanged (abandoned
 // because it changed during the edit, not a JSON object, no /etc/docker)
 // records neither the --docker source nor the container access its
-// insecure-registries entries were for. This is the ONE bump for the
-// branch. No agent.Features entry is added.
+// insecure-registries entries were for; a missing /etc/docker is created
+// (recorded in created_dirs) when docker0 shows Docker is installed and it
+// is not the snap package, so such a host converges. This is the ONE bump
+// for the branch. No agent.Features entry is added.
 const Version = "0.32.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged

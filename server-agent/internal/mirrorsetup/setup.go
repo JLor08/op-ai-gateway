@@ -52,7 +52,7 @@ var pypiPaths = []string{pipConfPath, uvTomlPath}
 
 // trackedDirs are the system directories whose creation a state records
 // (and the only ones it may name): /etc itself is never mirror-setup's.
-var trackedDirs = []string{path.Dir(uvTomlPath), aptSourcesDir}
+var trackedDirs = []string{path.Dir(uvTomlPath), aptSourcesDir, dockerDir}
 
 const (
 	// stateVersion is a state without the /etc/environment block;
@@ -203,7 +203,8 @@ type state struct {
 	// one).
 	Environment *envEntry `json:"environment,omitempty"`
 	// CreatedDirs are the system directories mirror-setup created for its
-	// files (only /etc/uv), removed again when empty on restore. Absent in
+	// files (of trackedDirs: /etc/uv, /etc/apt/sources.list.d, /etc/docker),
+	// removed again when empty on restore. Absent in
 	// states of earlier runs.
 	CreatedDirs []string `json:"created_dirs,omitempty"`
 	// Apt is the --apt record (absent without --apt).
@@ -615,8 +616,10 @@ func (s *setup) checkRestore(prev *state) error {
 	if prev.DockerFile == nil || prev.DockerFile == s.keptDocker {
 		return nil
 	}
-	_, _, err := s.daemonToStrip()
-	return err
+	if _, _, err := s.daemonToStrip(); err != nil {
+		return fmt.Errorf("%w; nothing was changed: repair it and run again", err)
+	}
+	return nil
 }
 
 // removeCreatedDirs removes the directories a run created, each only when

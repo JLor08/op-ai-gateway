@@ -415,8 +415,11 @@ func badFileChecks(t *testing.T, o Options, out string) {
 	absent(t, rooted(o, dockerBackupPath))
 }
 
+// TestDockerNotInstalled: without docker0 and without /etc/docker, Docker
+// is not installed: daemon.json is not written and /etc/docker not made.
 func TestDockerNotInstalled(t *testing.T) {
 	o := testOptions(t)
+	o.Interface = func(string) bool { return false }
 	out := mustRun(t, o, "--oci", ociArg, "--docker", "dockerhub")
 	if !strings.Contains(out, "mirror-setup: Docker not installed (no /etc/docker); daemon.json not changed") {
 		t.Fatalf("output %q lacks the warning", out)

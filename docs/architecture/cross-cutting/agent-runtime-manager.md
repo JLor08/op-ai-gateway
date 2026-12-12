@@ -7598,9 +7598,12 @@ refuses a version 3 state ("not a setup state of this agent") instead of restori
 branch.** No feature flag and no wire change: `mirror-setup` refuses a `daemon.json` that is no
 longer a plain JSON object before its restore changes any file; every state written while a run
 is under way, and the state of a run that failed, is marked `incomplete`, which the setup status
-reports as `outdated` instead of `current`; and a `daemon.json` left unchanged (also when it
-changed during the edit) records neither the Docker Hub source nor the container access its
-entries were for ([Storage Mirror §8](storage-mirror.md#8-system-setup-mirror-setup)).
+reports as `outdated` instead of `current`; a `daemon.json` left unchanged (also when it changed
+during the edit) records neither the Docker Hub source nor the container access its entries were
+for; and a missing `/etc/docker` is created when `docker0` shows Docker is installed (not for the
+Docker snap package), recorded in `created_dirs`. An older agent refuses a state naming
+`/etc/docker` there ("names a directory mirror-setup does not manage") instead of restoring part
+of it ([Storage Mirror §8](storage-mirror.md#8-system-setup-mirror-setup)).
 
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/

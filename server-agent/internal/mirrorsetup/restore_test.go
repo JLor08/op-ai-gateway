@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -92,26 +93,36 @@ func fullSetup(t *testing.T, o Options) {
 // system files, the /etc/environment block, the backups and state.json all
 // stay byte for byte, so the setup status (computed from the state) stays
 // true to the host.
+//
+// A daemon.json over 1 MiB is refused the same way, and both messages name
+// the file and say that nothing was changed.
 func TestRestoreRefusesUnparsableDaemonJSONBeforeAnyChange(t *testing.T) {
-	for name, args := range map[string][]string{
-		"rerun":  fullSetupArgs,
-		"remove": {"--remove"},
+	for _, tc := range []struct {
+		name, msg string
+		args      []string
+		broken    func(configured string) string
+	}{
+		{"rerun", "is not a plain JSON object file", fullSetupArgs, notAnObject},
+		{"remove", "is not a plain JSON object file", []string{"--remove"}, notAnObject},
+		{"too large rerun", "is larger than 1 MiB", fullSetupArgs, tooLarge},
+		{"too large remove", "is larger than 1 MiB", []string{"--remove"}, tooLarge},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			args := tc.args
 			o := testOptions(t)
 			fullSetup(t, o)
 			configured := string(readFile(t, rooted(o, daemonJSONPath)))
-			broken := strings.TrimSuffix(strings.TrimSpace(configured), "}")
-			writeFile(t, rooted(o, daemonJSONPath), []byte(broken), 0o644)
+			writeFile(t, rooted(o, daemonJSONPath), []byte(tc.broken(configured)), 0o644)
 			before := treeSnapshot(t, o.Root)
 
 			var out bytes.Buffer
 			err := Run(o, args, &out)
 			if err == nil {
-				t.Fatalf("Run(%q) succeeded on an unparsable daemon.json: %s", args, out.String())
+				t.Fatalf("Run(%q) succeeded on a daemon.json it cannot restore: %s", args, out.String())
 			}
-			if exitCode(t, err) != 1 || !strings.Contains(err.Error(), errDaemonNotPlain.Error()) {
-				t.Fatalf("error = %q, want the daemon.json message", err)
+			if want := daemonJSONPath + " " + tc.msg; exitCode(t, err) != 1 || !strings.Contains(err.Error(), want) ||
+				!strings.Contains(err.Error(), "nothing was changed") {
+				t.Fatalf("error = %q, want %q and that nothing was changed", err, want)
 			}
 			sameTree(t, o.Root, before)
 			if strings.Contains(out.String(), "restart the Docker daemon") {
@@ -123,6 +134,16 @@ func TestRestoreRefusesUnparsableDaemonJSONBeforeAnyChange(t *testing.T) {
 			mustRun(t, o, args...)
 		})
 	}
+}
+
+// notAnObject is daemon.json cut off before its closing brace.
+func notAnObject(configured string) string {
+	return strings.TrimSuffix(strings.TrimSpace(configured), "}")
+}
+
+// tooLarge is daemon.json padded past maxDaemonJSONBytes (still an object).
+func tooLarge(configured string) string {
+	return strings.Replace(configured, "{", "{"+strings.Repeat(" ", maxDaemonJSONBytes), 1)
 }
 
 // TestRestorePartialFailureMarksStateIncomplete: a restore that fails part
@@ -269,14 +290,24 @@ func TestDockerNotConfiguredRecordsNoDockerOrContainers(t *testing.T) {
 		mustRun(t, o, args...)
 		check(t, o)
 	})
-	t.Run("not installed", func(t *testing.T) {
+	t.Run("snap", func(t *testing.T) {
+		// docker0 is there, /etc/docker is not, and Docker is the snap
+		// package, which reads its own daemon.json: /etc/docker is not made.
 		o := testOptions(t)
-		mustRun(t, o, args...)
+		if err := os.MkdirAll(rooted(o, "/snap/docker"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out := mustRun(t, o, args...)
+		if !strings.Contains(out, "/var/snap/docker/current/config/daemon.json") {
+			t.Fatalf("output %q does not name the snap's daemon.json", out)
+		}
+		absent(t, rooted(o, dockerDir))
 		check(t, o)
 	})
 	t.Run("containers without oci keeps its record", func(t *testing.T) {
-		// --containers without --oci asks for no daemon.json entry, so its
-		// record stays.
+		// --containers without --oci asks for no daemon.json entry: the
+		// early return in applyDocker comes before dockerNotConfigured, so
+		// the record stays.
 		o := testOptions(t)
 		mustRun(t, o, "--containers")
 		if st := readState(t, o); st["containers"] != true {
@@ -312,4 +343,35 @@ func TestRestoreJournalsIncompleteBeforeTheFirstChange(t *testing.T) {
 	if st := readState(t, o); st["incomplete"] != nil {
 		t.Fatalf("final state = %v, want no incomplete marker", st)
 	}
+}
+
+// TestDockerCreatesEtcDockerWhenDockerRuns: with docker0 present (Docker
+// installed) but no /etc/docker, the run creates /etc/docker (0755, recorded
+// in created_dirs) and writes daemon.json, so the setup converges instead
+// of reading outdated for good; --remove takes both away again.
+func TestDockerCreatesEtcDockerWhenDockerRuns(t *testing.T) {
+	o := testOptions(t)
+	out := mustRun(t, o, "--containers", "--oci", ociArg, "--docker", "dockerhub")
+	if !strings.Contains(out, dockerRestartMsg) {
+		t.Fatalf("output %q lacks the restart message", out)
+	}
+	obj := daemonObject(t, o)
+	if got := daemonStrings(t, obj, keyMirrors); !slices.Equal(got, []string{"http://127.0.0.1:7481"}) {
+		t.Fatalf("registry-mirrors = %v", got)
+	}
+	if got := daemonStrings(t, obj, keyInsecure); !slices.Equal(got, []string{"172.17.0.1:7481", "172.17.0.1:7482"}) {
+		t.Fatalf("insecure-registries = %v", got)
+	}
+	st := readState(t, o)
+	if st["docker"] != "dockerhub" || st["containers"] != true || !slices.Contains(anyStrings(st["created_dirs"]), dockerDir) {
+		t.Fatalf("state = %v, want docker, containers and /etc/docker in created_dirs", st)
+	}
+	if fi, err := os.Stat(rooted(o, dockerDir)); err != nil || !fi.IsDir() {
+		t.Fatalf("/etc/docker: %v", err)
+	} else if !isWindows() && fi.Mode().Perm() != systemDirMode {
+		t.Fatalf("/etc/docker mode = %v, want %v", fi.Mode().Perm(), os.FileMode(systemDirMode))
+	}
+	mustRun(t, o, "--remove")
+	absent(t, rooted(o, dockerDir))
+	absent(t, rooted(o, statePath))
 }

@@ -1435,7 +1435,7 @@ It runs on Linux only, refuses to run without root, and never contacts the netwo
 | `--apt-ignore-valid-until` | With `--apt`: add `Check-Valid-Until: no` to the twins, so apt keeps accepting a signed release after its validity while the mirror is offline (weakens apt's protection against stale lists; your choice) |
 | `--oci NAME=PORT[,NAME=PORT]` | The profile's oci sources, each with its forwarder port (`mirror_client_oci_base_port` plus the source's offset; `1024`..`65535`, distinct, not `--port`); repeatable, at most 16. Recorded for the setup status |
 | `--docker NAME` | The `--oci` source that is Docker Hub's: `http://127.0.0.1:<its port>` is prepended to `registry-mirrors` in `/etc/docker/daemon.json` |
-| `--containers` | Record container access; needs a `docker0` interface ("docker0 not found; is Docker installed?"). With `--oci`, every OCI port on docker0's IPv4 address goes into `insecure-registries` in `daemon.json` |
+| `--containers` | Record container access; needs a `docker0` interface ("docker0 not found; is Docker installed?"). With `--oci`, every OCI port on docker0's IPv4 address goes into `insecure-registries` in `daemon.json`, and container access is recorded only when those entries were set up (not when `daemon.json` is left unchanged, see Docker below) |
 | `--remove` | Undo the recorded setup; takes no other flag |
 
 A usage error exits 2, any other failure 1.
@@ -1459,10 +1459,10 @@ What it guarantees:
 - **Ownership.** Every file it writes starts with the line
   `# Managed by op-ai-server-agent (mirror). Remove this line to take ownership.` Remove that
   line and the file is yours: neither a rerun nor `--remove` changes it.
-- **Directories.** A directory it creates (`/etc/uv`, `/etc/apt/sources.list.d`) is made 0755
-  regardless of the umask, and a parent directory other users cannot search is reported as a
-  warning. A symlinked `/etc/uv` that points to a directory is followed; links are refused only
-  inside `/etc/op-ai-mirror`.
+- **Directories.** A directory it creates (`/etc/uv`, `/etc/apt/sources.list.d`, `/etc/docker`) is
+  made 0755 regardless of the umask, and a parent directory other users cannot search is reported
+  as a warning. A symlinked `/etc/uv` that points to a directory is followed; links are refused
+  only inside `/etc/op-ai-mirror`.
 - **`/etc/environment`.** With `--hf` the block between `# BEGIN op-ai-server-agent mirror` and
   `# END op-ai-server-agent mirror` is appended and every other line kept byte for byte. The file
   is left alone, with a warning, when it is a symlink or not a regular file, when one marker line
@@ -1485,18 +1485,20 @@ What it guarantees:
 - **Docker.** `daemon.json` gets only the entries the flags ask for: the mirror prepended to
   `registry-mirrors` (your own entries stay after it) and the docker0 addresses appended to
   `insecure-registries`; an entry already there is not added again, every other key is kept, and
-  only what was added is recorded and later removed. The file is left alone, with a warning, when
-  `/etc/docker` is missing or `daemon.json` is a link, not a regular file, larger than 1 MiB, not
-  a JSON object, has one of the two keys as anything but an array of strings, or changes while
+  only what was added is recorded and later removed. A missing `/etc/docker` is created (and
+  removed again by `--remove` when empty) when `docker0` exists, except for the Docker snap
+  package, which reads `/var/snap/docker/current/config/daemon.json` instead. The file is left
+  alone, with a warning, when Docker is not installed (no `docker0`, no `/etc/docker`) or is the
+  snap package, or `daemon.json` is a link, not a regular file, larger than 1 MiB, not a JSON
+  object, has one of the two keys as anything but an array of strings, or changes while
   `mirror-setup` edits it; the state then records no Docker Hub source (and, for the
   `insecure-registries` entries of `--containers`, no container access), so the setup reads
   `outdated` until a run can configure Docker. A rerun that asks for the same entries leaves the
-  file as it is. **`mirror-setup` never restarts Docker.**
-  When it changed `daemon.json` it prints "docker: restart the Docker daemon to use the mirror (for
-  example systemctl restart docker)" (after `--remove`: "to stop using the mirror"); restarting
-  Docker stops the running containers. Docker uses `registry-mirrors` for Docker Hub only: pull
-  other registries' images as `127.0.0.1:<port>/<image>` (the portal shows the rewritten
-  references).
+  file as it is. **`mirror-setup` never restarts Docker.** When it changed `daemon.json` it prints
+  "docker: restart the Docker daemon to use the mirror (for example systemctl restart docker)"
+  (after `--remove`: "to stop using the mirror"); restarting Docker stops the running containers.
+  Docker uses `registry-mirrors` for Docker Hub only: pull other registries' images as
+  `127.0.0.1:<port>/<image>` (the portal shows the rewritten references).
 - **`--remove`** restores every backup to its path, keeps a file you took over (together with
   its backup), removes a directory only if it created it and it is still an empty real directory
   (never your link or file that replaced it), deletes exactly the `/etc/environment` block (with
