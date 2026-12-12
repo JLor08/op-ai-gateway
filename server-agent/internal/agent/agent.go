@@ -585,7 +585,15 @@ import (
 // and oci source types; the optional settings mirror_tool_apt_get and
 // mirror_client_oci_base_port, file or environment only; the feature
 // mirror_oci_ports; the mirror-setup flags apt, oci and docker).
-const Version = "0.32.0"
+//
+// 0.32.0 -> 0.32.1 is the single bump for the mirror-setup restore status
+// fix. PATCH: mirror-setup refuses a daemon.json that is no longer a plain
+// JSON object before its restore changes any file (it used to fail only
+// after the apt twin, the system files and the /etc/environment block were
+// gone), and a restore that fails part way writes its state with
+// "incomplete", which the setup status reports as outdated instead of
+// current. No agent.Features entry is added.
+const Version = "0.32.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine

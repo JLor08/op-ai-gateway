@@ -214,7 +214,15 @@ type state struct {
 	OCI        []ociPort    `json:"oci,omitempty"`
 	Docker     string       `json:"docker,omitempty"`
 	DockerFile *dockerState `json:"docker_file,omitempty"`
-	At         string       `json:"at"`
+	// Incomplete marks a state a failed restore wrote: it keeps the entries
+	// that could not be undone and the old setup description (port, flags,
+	// sources), while other parts of that setup may already be gone. The
+	// agent's setup status reads such a state as outdated, never current,
+	// whatever its description says. Only restore sets it; apply always
+	// writes a fresh state without it. An older agent ignores the field (a
+	// plain json.Unmarshal), so it needs no new state version.
+	Incomplete bool   `json:"incomplete,omitempty"`
+	At         string `json:"at"`
 }
 
 // fileEntry is one file mirror-setup wrote and, when the operator had one
@@ -539,7 +547,18 @@ func validBackup(backup string) bool {
 // failed re-enable (a full disk, a read-only remount) keeps the twin, so
 // the host's apt never loses the mirrored repositories (apply's order in
 // reverse: a failure leaves duplicates, which apt tolerates, never a gap).
+//
+// What can be refused before anything changes is checked first
+// (checkRestore): a daemon.json that is no longer a plain JSON object fails
+// the run with no file and no state touched, instead of after the twin,
+// the files and the /etc/environment block are already gone. A failure
+// after that (an I/O error part way) writes the remaining entries with
+// Incomplete set, so the setup status reads outdated rather than current
+// for a setup restore has already partly taken away.
 func (s *setup) restore(prev *state) error {
+	if err := s.checkRestore(prev); err != nil {
+		return opErr("restore the previous setup", err)
+	}
 	var errs []error
 	if prev.Apt != nil {
 		errs = append(errs, s.restoreApt(prev.Apt)...)
@@ -571,10 +590,25 @@ func (s *setup) restore(prev *state) error {
 		return nil
 	}
 	prev.Files = left
+	prev.Incomplete = true
 	if err := s.writeState(prev, true); err != nil {
 		errs = append(errs, err)
 	}
 	return opErr("restore the previous setup", errors.Join(errs...))
+}
+
+// checkRestore checks, before restore changes anything, the preconditions
+// a restore step would otherwise only find part way: the paths are
+// validated already (state.validate, when the state is read), and the one
+// content a step refuses is daemon.json's (restoreDocker needs a plain JSON
+// object, daemonToStrip). The other steps refuse no content: a file without
+// its marker or block is left alone, not an error.
+func (s *setup) checkRestore(prev *state) error {
+	if prev.DockerFile == nil || prev.DockerFile == s.keptDocker {
+		return nil
+	}
+	_, _, err := s.daemonToStrip()
+	return err
 }
 
 // removeCreatedDirs removes the directories a run created, each only when

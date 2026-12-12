@@ -7594,6 +7594,12 @@ sends port offsets and client config only to an agent declaring `mirror_oci_port
 the setup flags a target reports, so no upgrade order is needed; an older agent's `mirror-setup`
 refuses a version 3 state ("not a setup state of this agent") instead of restoring part of it.
 
+**`0.32.0` → `0.32.1` (the `mirror-setup` restore status) is PATCH.** No feature flag and no wire
+change: `mirror-setup` refuses a `daemon.json` that is no longer a plain JSON object before its
+restore changes any file, and a restore that fails part way marks its state `incomplete`, which
+the setup status reports as `outdated` instead of `current`
+([Storage Mirror §8](storage-mirror.md#8-system-setup-mirror-setup)).
+
 **Not every gateway-side feature touching a runtime spec needs a bump.** The
 per-spec endpoint-mode trio — `RuntimeSpec.APIFlavors`/`ResponsesMode`/
 `MessagesMode` (§11.5; [Compatibility & Inference

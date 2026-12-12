@@ -582,6 +582,10 @@ type setupState struct {
 	} `json:"apt"`
 	OCI    []setupOCI `json:"oci"`
 	Docker string     `json:"docker"`
+	// Incomplete is set on a state a failed mirror-setup restore wrote:
+	// parts of the recorded setup may already be gone, so it is outdated
+	// whatever the other fields say.
+	Incomplete bool `json:"incomplete"`
 }
 
 // setupApt is one apt source of a setup: its name and upstream URL.
@@ -642,8 +646,8 @@ func (c *Client) setupWantLocked() setupWant {
 
 // setupStatus is a target's setup status from its state file: absent
 // without one (raw nil), unknown when it is not a version 1..3 state
-// object, outdated when what it recorded no longer matches want
-// (setupMatches), else current.
+// object, outdated when a failed restore left it incomplete or what it
+// recorded no longer matches want (setupMatches), else current.
 func setupStatus(target, binary string, raw []byte, want setupWant, flags []string) sample.MirrorSetupStatus {
 	row := sample.MirrorSetupStatus{Target: target, Binary: binary, State: setupAbsent, Flags: flags}
 	if raw == nil {
@@ -656,7 +660,7 @@ func setupStatus(target, binary string, raw []byte, want setupWant, flags []stri
 	}
 	row.Port, row.SystemTools, row.Containers = s.Port, s.SystemTools, s.Containers
 	row.State = setupCurrent
-	if !setupMatches(s, want, flags) {
+	if s.Incomplete || !setupMatches(s, want, flags) {
 		row.State = setupOutdated
 	}
 	return row

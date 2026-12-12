@@ -437,14 +437,13 @@ func (s *setup) restoreDocker(st *state) error {
 	if d == nil || d == s.keptDocker {
 		return nil
 	}
-	fi, err := os.Lstat(s.abs(daemonJSONPath))
-	found := false
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
+	fi, obj, err := s.daemonToStrip()
+	if err != nil {
 		return err
-	case fi.Mode().IsRegular():
-		if found, err = s.stripDocker(*d, fi); err != nil {
+	}
+	found := false
+	if fi != nil {
+		if found, err = s.stripDocker(*d, fi, obj); err != nil {
 			return err
 		}
 	}
@@ -455,24 +454,43 @@ func (s *setup) restoreDocker(st *state) error {
 	return nil
 }
 
-// stripDocker removes the added strings from daemon.json (fi), keeping
-// every other key's raw value, and reports whether there was any. A file
-// that is no longer a plain JSON object is errDaemonNotPlain: nothing is
-// changed and the record stays. A file
-// mirror-setup created goes when nothing else is left in it, also when the
-// operator already took the entries out.
-func (s *setup) stripDocker(d dockerState, fi os.FileInfo) (bool, error) {
-	raw, err := readBounded(s.abs(daemonJSONPath), maxDaemonJSONBytes)
+// daemonToStrip reads daemon.json for restoreDocker: its info and JSON
+// object, nil info when there is nothing to strip (no file, or a link or
+// other non-regular file, which is the operator's). A regular file that is
+// unreadable, larger than maxDaemonJSONBytes or no longer a plain JSON
+// object (errDaemonNotPlain) is an error: nothing is changed and the record
+// stays, since our entries may still be in it, so a run after the operator
+// repaired the file removes them. restore calls it before any change too
+// (checkRestore), so such a file fails the run before the other files are
+// restored.
+func (s *setup) daemonToStrip() (os.FileInfo, map[string]json.RawMessage, error) {
+	p := s.abs(daemonJSONPath)
+	fi, err := os.Lstat(p)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil, nil
+	case err != nil:
+		return nil, nil, err
+	case !fi.Mode().IsRegular():
+		return nil, nil, nil
+	}
+	raw, err := readBounded(p, maxDaemonJSONBytes)
 	if err != nil {
-		return false, err
+		return nil, nil, err
 	}
 	obj, ok := parseDaemonObject(raw)
 	if !ok {
-		// Our entries may still be in it: keep the record (the caller keeps
-		// it on an error), so a run after the operator repaired the file
-		// removes them.
-		return false, errDaemonNotPlain
+		return nil, nil, errDaemonNotPlain
 	}
+	return fi, obj, nil
+}
+
+// stripDocker removes the added strings from daemon.json (fi, its JSON
+// object obj: daemonToStrip), keeping every other key's raw value, and
+// reports whether there was any. A file mirror-setup created goes when
+// nothing else is left in it, also when the operator already took the
+// entries out.
+func (s *setup) stripDocker(d dockerState, fi os.FileInfo, obj map[string]json.RawMessage) (bool, error) {
 	m := removeEntries(obj, keyMirrors, d.AddedMirrors, slices.Contains(d.CreatedKeys, keyMirrors))
 	i := removeEntries(obj, keyInsecure, d.AddedInsecure, slices.Contains(d.CreatedKeys, keyInsecure))
 	if d.Created && len(obj) == 0 {

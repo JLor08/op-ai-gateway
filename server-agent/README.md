@@ -1448,7 +1448,9 @@ What it guarantees:
   recorded **before** it is made, and every run first restores what the previous run recorded, so
   a rerun with other flags, or after an interruption, never stacks changes. A state that records
   apt, OCI ports or Docker is version 3; an older agent refuses it instead of restoring part of
-  it.
+  it. A `daemon.json` the restore cannot read as a JSON object fails the run before any file is
+  restored; a restore that fails part way (a full disk, a read-only remount) keeps what it could
+  not undo in the state and marks it `incomplete`, and nothing new is applied.
 - **Backups.** A file the operator owns (or a link) at a target path is moved to
   `/etc/op-ai-mirror/backup/` (mode 0700) before the managed file is written; while an earlier
   backup is kept, a new one is numbered `.1` to `.99`. A takeover over an earlier takeover leaves
@@ -1504,7 +1506,8 @@ flags the binary supports (`hf`, `no-pypi`, `apt`, `oci`, `docker`; in a WSL dis
 `no-pypi` only when its helper lists `mirror_env_hf`, and `apt`, `oci` and `docker` only when it
 lists `mirror_setup_apt_oci`). A changed pypi primary, extras or Hugging Face source makes a
 system-tools setup `outdated`, and so do changed apt sources (names or URLs), OCI ports or Docker
-Hub source for a target whose binary supports those flags. See
+Hub source for a target whose binary supports those flags. A state marked `incomplete` (a failed
+restore) is always `outdated`: run the command again once the cause is fixed. See
 [Storage Mirror §8](../docs/architecture/cross-cutting/storage-mirror.md#8-system-setup-mirror-setup).
 
 ## Privileged helper (Linux)
